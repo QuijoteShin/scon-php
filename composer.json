@@ -27,5 +27,9 @@
             "homepage": "https://github.com/QuijoteShin"
         }
     ],
-    "minimum-stability": "stable"
+    "minimum-stability": "stable",
+    "scripts": {
+        "post-install-cmd": "Scon\\Installer::install",
+        "post-update-cmd": "Scon\\Installer::install"
+    }
 }

@@ -24,8 +24,17 @@ namespace Scon;
 
 class Scon {
 
+    # Native extension auto-detect — uses Rust FFI when php-scon is loaded
+    private static function hasNative(): bool {
+        return \extension_loaded('scon') || \extension_loaded('scon-php-ext');
+    }
+
     # Encode PHP data to SCON string
     public static function encode(mixed $data, array $options = []): string {
+        if (self::hasNative() && empty($options['schemas']) && empty($options['responses']) && empty($options['security'])) {
+            $indent = $options['indent'] ?? 1;
+            return $indent > 1 ? \scon_encode_indent($data, $indent) : \scon_encode($data);
+        }
         $encoder = new Encoder($options);
         $schemas = $options['schemas'] ?? [];
         $responses = $options['responses'] ?? [];
@@ -33,25 +42,39 @@ class Scon {
         return $encoder->encode($data, $schemas, $responses, $security);
     }
 
-    # Decode SCON string — associative=true (default): arrays, false: stdClass for objects
+    # Decode SCON string — uses native tape decoder when available
     public static function decode(string $sconString, array $options = []): array|object {
+        if (self::hasNative() && empty($options)) {
+            return \scon_decode($sconString);
+        }
         $decoder = new Decoder($options);
         return $decoder->decode($sconString);
     }
 
     # Minify SCON string to single line
     public static function minify(string $sconString): string {
+        if (self::hasNative()) {
+            return \scon_minify($sconString);
+        }
         return Minifier::minify($sconString);
     }
 
     # Expand minified SCON to indented format
     public static function expand(string $minifiedString, array $options = []): string {
+        if (self::hasNative()) {
+            return \scon_expand($minifiedString, $options['indent'] ?? 1);
+        }
         return Minifier::expand($minifiedString, $options['indent'] ?? 1);
     }
 
-    # Validate SCON data against rules
+    # Validate SCON data against rules (pure PHP only, no native equivalent)
     public static function validate(mixed $data, array $options = []): array {
         $validator = new Validator($options);
         return $validator->validate($data);
+    }
+
+    # Check if native extension is available
+    public static function isAccelerated(): bool {
+        return self::hasNative();
     }
 }

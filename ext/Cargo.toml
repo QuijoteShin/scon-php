@@ -1,0 +1,15 @@
+# ext/Cargo.toml — SCON PHP native extension via ext-php-rs
+[package]
+name = "scon-php-ext"
+version = "1.0.1"
+edition = "2021"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+scon = "1.0.1"
+ext-php-rs = "0.13"
+itoa = "1"
+ryu = "1"
