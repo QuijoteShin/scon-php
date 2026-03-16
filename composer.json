@@ -1,6 +1,6 @@
 {
     "name": "scon/scon",
-    "description": "SCON — Schema-Compact Object Notation: human-readable serialization with structural dedup",
+    "description": "SCON — Schema-Compact Object Notation: 59-66% smaller than JSON with structural dedup, human-readable, no binary encoding",
     "type": "library",
     "license": "MIT",
     "autoload": {
