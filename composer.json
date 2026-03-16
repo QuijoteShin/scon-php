@@ -1,0 +1,31 @@
+{
+    "name": "scon/scon",
+    "description": "SCON — Schema-Compact Object Notation: human-readable serialization with structural dedup",
+    "type": "library",
+    "license": "MIT",
+    "autoload": {
+        "psr-4": {
+            "Scon\\": "src/"
+        }
+    },
+    "require": {
+        "php": ">=8.1"
+    },
+    "keywords": [
+        "serialization",
+        "json-alternative",
+        "schema",
+        "dedup",
+        "parser",
+        "scon",
+        "compact"
+    ],
+    "homepage": "https://github.com/QuijoteShin/scon-php",
+    "authors": [
+        {
+            "name": "QuijoteShin",
+            "homepage": "https://github.com/QuijoteShin"
+        }
+    ],
+    "minimum-stability": "stable"
+}
