@@ -515,7 +515,9 @@ class Decoder {
 
     private function parseArrayHeader(string $content): array {
         $key = null;
-        $bracketStart = strpos($content, self::OPEN_BRACKET);
+        # Skip a quoted key first: its content may hold [ { : that are not structural
+        $scanFrom = $this->quotedKeyEnd($content);
+        $bracketStart = strpos($content, self::OPEN_BRACKET, $scanFrom);
 
         if ($bracketStart > 0) {
             $rawKey = trim(substr($content, 0, $bracketStart));
@@ -544,7 +546,7 @@ class Decoder {
         $colonIndex = strpos($content, self::COLON, $bracketEnd);
 
         if ($braceStart !== false && ($colonIndex === false || $braceStart < $colonIndex)) {
-            $braceEnd = strpos($content, self::CLOSE_BRACE, $braceStart);
+            $braceEnd = $this->findFieldsEnd($content, $braceStart);
             if ($braceEnd !== false) {
                 $fieldsContent = substr($content, $braceStart + 1, $braceEnd - $braceStart - 1);
                 $fields = $this->parseDelimitedValues($fieldsContent, $delimiter);
@@ -794,14 +796,41 @@ class Decoder {
         return '';
     }
 
+    # Offset right after a leading quoted key, 0 when the line has no quoted key
+    private function quotedKeyEnd(string $content): int {
+        if ($content === '' || $content[0] !== self::DOUBLE_QUOTE) return 0;
+        $close = $this->findClosingQuote($content, 0);
+        return $close === -1 ? 0 : $close + 1;
+    }
+
+    # Closing } of a tabular field list, ignoring braces inside quoted field names
+    private function findFieldsEnd(string $str, int $start): int|false {
+        $len = strlen($str);
+        for ($i = $start + 1; $i < $len; $i++) {
+            $char = $str[$i];
+            if ($char === self::DOUBLE_QUOTE) {
+                $close = $this->findClosingQuote($str, $i);
+                if ($close === -1) return false;
+                $i = $close;
+                continue;
+            }
+            if ($char === self::CLOSE_BRACE) return $i;
+        }
+        return false;
+    }
+
     private function isArrayHeader(string $content): bool {
-        $bracketPos = strpos($content, self::OPEN_BRACKET);
-        $colonPos = strpos($content, self::COLON);
+        $scanFrom = $this->quotedKeyEnd($content);
+        $bracketPos = strpos($content, self::OPEN_BRACKET, $scanFrom);
+        $colonPos = strpos($content, self::COLON, $scanFrom);
         # [N]: pattern requires bracket BEFORE colon (e.g. tags[3]: not key: [])
         return $bracketPos !== false && $colonPos !== false && $bracketPos < $colonPos;
     }
 
     private function isKeyValueLine(string $content): bool {
+        $scanFrom = $this->quotedKeyEnd($content);
+        # A quoted key must be followed by its colon or an array header (a lone "a:b" is a string, not a pair)
+        if ($scanFrom > 0) return ($content[$scanFrom] ?? '') === self::COLON || $this->isArrayHeader($content);
         return str_contains($content, self::COLON);
     }
 
