@@ -103,7 +103,9 @@ class Minifier {
                     $lines[] = str_repeat(' ', $indent * $depth) . $trimmed;
 
                     # Scope openers: increase depth for children
-                    if (preg_match('/:$/', $trimmed) && !preg_match('/:\s*\S/', $trimmed)) {
+                    # Quoted spans are blanked first: a colon inside a quoted key must not look like "key: value"
+                    $bare = preg_replace('/"(?:[^"\\\\]|\\\\.)*"/', '""', $trimmed);
+                    if (preg_match('/:$/', $bare) && !preg_match('/:\s*\S/', $bare)) {
                         $depth++;
                     }
                     # List item children are indented 1 level deeper
