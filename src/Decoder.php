@@ -439,6 +439,16 @@ class Decoder {
                     continue;
                 }
 
+                # Nested primitive list (- [2]: 1, 2) before the key-value test: its colon is a header colon
+                if ($this->isArrayHeader($itemContent) && $this->parseArrayHeader($itemContent)['key'] === null) {
+                    $itemHeader = $this->parseArrayHeader($itemContent);
+                    $result[] = $itemHeader['inlineValues'] !== null
+                        ? $this->parseDelimitedValues($itemHeader['inlineValues'], $itemHeader['delimiter'])
+                        : [];
+                    $i++;
+                    continue;
+                }
+
                 if ($this->isKeyValueLine($itemContent)) {
                     $obj = $this->decodeListItemObject($line, $parsedLines, $i, $baseDepth);
                     $result[] = $obj;
