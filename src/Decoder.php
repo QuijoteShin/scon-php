@@ -662,7 +662,8 @@ class Decoder {
         if (is_numeric($trimmed)) {
             if (str_contains($trimmed, '.') || str_contains($trimmed, 'e') || str_contains($trimmed, 'E')) {
                 $num = floatval($trimmed);
-                return ($num === 0.0 && 1 / $num === -INF) ? 0 : $num;
+                # Negative zero by sign, not 1/$num: PHP 8 throws DivisionByZeroError on 1/0.0
+                return ($num === 0.0 && $trimmed[0] === '-') ? 0 : $num;
             }
             return intval($trimmed);
         }
