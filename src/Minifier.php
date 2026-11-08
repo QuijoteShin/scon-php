@@ -105,11 +105,14 @@ class Minifier {
                     # Scope openers: increase depth for children
                     # Quoted spans are blanked first: a colon inside a quoted key must not look like "key: value"
                     $bare = preg_replace('/"(?:[^"\\\\]|\\\\.)*"/', '""', $trimmed);
-                    if (preg_match('/:$/', $bare) && !preg_match('/:\s*\S/', $bare)) {
+                    $isListItem = str_starts_with($trimmed, '- ');
+                    # Array header as first field of a list item (- k[2]{a}:): its rows sit one level down, not two
+                    $isListHeader = $isListItem && preg_match('/\\]( ?\\{[^}]*\\})?:$/', $bare);
+                    if (preg_match('/:$/', $bare) && !preg_match('/:\s*\S/', $bare) && !$isListHeader) {
                         $depth++;
                     }
                     # List item children are indented 1 level deeper
-                    if (str_starts_with($trimmed, '- ')) {
+                    if ($isListItem) {
                         $depth++;
                     }
                 }
