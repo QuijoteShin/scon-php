@@ -403,7 +403,8 @@ class Decoder {
         return $this->decodeExpandedArray($index, $parsedLines, $baseDepth, $header['length']);
     }
 
-    private function decodeTabularArray(int $headerIdx, array &$parsedLines, int $baseDepth, int $expected, array $fields, string $delim): array {
+    # $next receives the index of the first line after the rows, so callers can resume right there
+    private function decodeTabularArray(int $headerIdx, array &$parsedLines, int $baseDepth, int $expected, array $fields, string $delim, ?int &$next = null): array {
         $result = [];
         $i = $headerIdx + 1;
 
@@ -418,10 +419,11 @@ class Decoder {
             $i++;
         }
 
+        $next = $i;
         return $result;
     }
 
-    private function decodeExpandedArray(int $headerIdx, array &$parsedLines, int $baseDepth, int $expected): array {
+    private function decodeExpandedArray(int $headerIdx, array &$parsedLines, int $baseDepth, int $expected, ?int &$next = null): array {
         $result = [];
         $i = $headerIdx + 1;
 
@@ -469,30 +471,49 @@ class Decoder {
             $i++;
         }
 
+        $next = $i;
         return $result;
     }
 
     private function decodeListItemObject(array $line, array &$parsedLines, int $index, int $baseDepth): array {
         $itemContent = substr($line['content'], strlen(self::LIST_ITEM_PREFIX));
-        $keyData = $this->parseKey($itemContent);
-        $key = $keyData['key'];
-        $rest = trim(substr($itemContent, $keyData['end']));
-
         $result = [];
         $contDepth = $baseDepth + 2; # continuation fields are 2 levels deeper than array header
+        $i = $index + 1;
 
-        if ($rest !== '' && str_starts_with($rest, '@')) {
-            $result[$key] = $this->resolveReference($rest);
-        } elseif ($rest !== '') {
-            $result[$key] = $this->parsePrimitive($rest);
-        } elseif ($index + 1 < count($parsedLines) && $parsedLines[$index + 1]['depth'] >= $contDepth) {
-            $result[$key] = $this->decodeObject($contDepth, $parsedLines, $index + 1);
+        $itemHeader = $this->isArrayHeader($itemContent) ? $this->parseArrayHeader($itemContent) : null;
+        if ($itemHeader !== null && $itemHeader['key'] !== null) {
+            # First value is an array (- k[2]: 1, 2 / - k[2]{a}: rows / - k[2]: dash items): its rows
+            # sit at $contDepth, the same depth as the sibling fields, so resume after the rows by count
+            $key = $itemHeader['key'];
+            $itemDepth = $baseDepth + 1;
+            if ($itemHeader['length'] === 0) {
+                $result[$key] = [];
+            } elseif ($itemHeader['inlineValues'] !== null && $itemHeader['fields'] === null) {
+                $result[$key] = $this->parseDelimitedValues($itemHeader['inlineValues'], $itemHeader['delimiter']);
+            } elseif ($itemHeader['fields'] !== null) {
+                $result[$key] = $this->decodeTabularArray($index, $parsedLines, $itemDepth, $itemHeader['length'], $itemHeader['fields'], $itemHeader['delimiter'], $i);
+            } else {
+                $result[$key] = $this->decodeExpandedArray($index, $parsedLines, $itemDepth, $itemHeader['length'], $i);
+            }
         } else {
-            $result[$key] = [];
+            $keyData = $this->parseKey($itemContent);
+            $key = $keyData['key'];
+            $rest = trim(substr($itemContent, $keyData['end']));
+
+            if ($rest !== '' && str_starts_with($rest, '@')) {
+                $result[$key] = $this->resolveReference($rest);
+            } elseif ($rest !== '') {
+                $result[$key] = $this->parsePrimitive($rest);
+            } elseif ($index + 1 < count($parsedLines) && $parsedLines[$index + 1]['depth'] > $contDepth) {
+                # The encoder writes a nested object one level below the sibling fields
+                $result[$key] = $this->decodeObject($contDepth + 1, $parsedLines, $index + 1);
+            } else {
+                $result[$key] = [];
+            }
         }
 
         # Parse continuation fields (same indent as content after "- ")
-        $i = $index + 1;
         while ($i < count($parsedLines)) {
             $nextLine = $parsedLines[$i];
             if ($nextLine['depth'] < $contDepth) break;
