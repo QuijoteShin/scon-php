@@ -72,6 +72,9 @@ foreach ($keys as $key) {
             roundtrip(['outer' => [$key => $val]]);
             roundtrip([['z' => 1, $key => $val], ['z' => 2, $key => $val]]);
             roundtrip([[$key => 1, 'z' => $val], [$key => 2, 'z' => $val]]);
+            # Key and array/object value as the FIRST field of a list item
+            roundtrip([[$key => $val, 'z' => 1], [$key => $val, 'z' => 2]]);
+            roundtrip(['items' => [[$key => [1, 2], 'z' => 1], ['y' => 2, $key => ['q' => [1, 2]]], ['y' => 2, $key => [['a' => 1], ['a' => 2]]]]]);
         });
     }
 }
@@ -91,12 +94,27 @@ check('minified sample', function () {
 });
 
 echo "\n-- Floats --\n";
-foreach ([1793085411.0363443, 48.01292210980191, 0.1 + 0.2, 1e-7, 1.0, -2.5e20, 123456789.123456789] as $f) {
+foreach ([1793085411.0363443, 48.01292210980191, 0.1 + 0.2, 1e-7, 1.0, 0.0, -2.5e20, 123456789.123456789] as $f) {
     check("float $f", function () use ($f) {
         $back = Scon::decode(Scon::encode(['v' => $f]))['v'];
         if ($back !== $f) throw new \RuntimeException(var_export($f, true) . ' -> ' . var_export($back, true));
     });
 }
+
+check('float zero forms', function () {
+    # -0.0 is normalized to 0 by the decoder; 0.0 stays a float
+    if (Scon::decode(Scon::encode(['v' => -0.0]))['v'] != 0) throw new \RuntimeException('-0.0');
+    $back = Scon::decode("rows[1]{t,x}:\n 0.0, 44.78, 50.0, 1.0, false");
+    if (!same([['t' => 0.0, 'x' => 44.78]], [['t' => $back['rows'][0]['t'], 'x' => $back['rows'][0]['x']]])) throw new \RuntimeException('0.0 row');
+    foreach (['0.0', '-0.0', '0', '1e-7'] as $lit) {
+        $v = Scon::decode("v: $lit")['v'];
+        if ($v != 0 && $lit !== '1e-7') throw new \RuntimeException("$lit -> " . var_export($v, true));
+    }
+    if (!is_float(Scon::decode('v: 0.0')['v'])) throw new \RuntimeException('0.0 must stay float');
+});
+check('real row with 0.0', function () {
+    roundtrip(json_decode('{"9:16":[{"t":0.0,"x":44.78391220009392,"y":50.0,"zoom":1.0,"fit":false},{"t":1.6,"x":30.6,"y":50.0,"zoom":1.0,"fit":false}]}', true));
+});
 
 echo "\n-- Fuzz --\n";
 mt_srand(20260508);
@@ -122,8 +140,7 @@ $gen = function (int $depth) use (&$gen, $prim, $keys) {
     $kind = mt_rand(0, 2);
     $list = [];
     for ($i = 0; $i < $n; $i++) {
-        # Objects inside lists start with a primitive: list items whose first value is an array/object are a known decoder gap
-        $list[] = $kind === 0 ? $prim() : ($kind === 1 ? ['a:b' => $prim(), 'c' => $prim()] : $obj(['f' => $prim()]));
+        $list[] = $kind === 0 ? $prim() : ($kind === 1 ? ['a:b' => $prim(), 'c' => $prim()] : $obj());
     }
     return $list;
 };
