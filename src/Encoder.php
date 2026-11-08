@@ -433,9 +433,11 @@ class Encoder {
     private function encodePrimitive(mixed $value): string {
         if ($value === null) return self::NULL_LITERAL;
         if (is_bool($value)) return $value ? self::TRUE_LITERAL : self::FALSE_LITERAL;
-        if (is_int($value) || is_float($value)) {
-            if ($value === 0 && is_float($value) && 1 / $value === -INF) return '0';
-            return strval($value);
+        if (is_int($value)) return strval($value);
+        if (is_float($value)) {
+            # Shortest round-trip repr; strval() honors the 'precision' ini (14) and drops digits
+            $encoded = json_encode($value, JSON_PRESERVE_ZERO_FRACTION);
+            return $encoded !== false ? $encoded : strval($value);
         }
         if (is_string($value)) return $this->encodeString($value);
         return '';
