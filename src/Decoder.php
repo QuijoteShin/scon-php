@@ -444,10 +444,18 @@ class Decoder {
                 # Nested primitive list (- [2]: 1, 2) before the key-value test: its colon is a header colon
                 if ($this->isArrayHeader($itemContent) && $this->parseArrayHeader($itemContent)['key'] === null) {
                     $itemHeader = $this->parseArrayHeader($itemContent);
-                    $result[] = $itemHeader['inlineValues'] !== null
-                        ? $this->parseDelimitedValues($itemHeader['inlineValues'], $itemHeader['delimiter'])
-                        : [];
-                    $i++;
+                    if ($itemHeader['inlineValues'] !== null && $itemHeader['fields'] === null) {
+                        $result[] = $this->parseDelimitedValues($itemHeader['inlineValues'], $itemHeader['delimiter']);
+                        $i++;
+                    } elseif ($itemHeader['length'] === 0) {
+                        $result[] = [];
+                        $i++;
+                    } elseif ($itemHeader['fields'] !== null) {
+                        $result[] = $this->decodeTabularArray($i, $parsedLines, $baseDepth + 1, $itemHeader['length'], $itemHeader['fields'], $itemHeader['delimiter'], $i);
+                    } else {
+                        # A list inside the list: its own items sit one level deeper
+                        $result[] = $this->decodeExpandedArray($i, $parsedLines, $baseDepth + 1, $itemHeader['length'], $i);
+                    }
                     continue;
                 }
 

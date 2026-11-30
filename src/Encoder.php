@@ -172,6 +172,11 @@ class Encoder {
             return $this->encodePrimitive($data);
         }
 
+        if ($data instanceof \stdClass) {
+            if ($this->isEmptyObject($data)) return self::OPEN_BRACE . self::CLOSE_BRACE;
+            $data = (array)$data;
+        }
+
         if (is_array($data) && $this->isSequentialArray($data)) {
             $items = array_map(fn($v) => $this->encodeInline($v), $data);
             return self::OPEN_BRACKET . implode(', ', $items) . self::CLOSE_BRACKET;
@@ -299,24 +304,41 @@ class Encoder {
         yield $this->indentedLine($depth, $header);
 
         foreach ($items as $item) {
-            if ($this->isPrimitive($item)) {
-                yield $this->indentedListItem($depth + 1, $this->encodePrimitive($item));
-            } elseif (is_array($item) && !$this->isSequentialArray($item)) {
-                $schemaRef = $this->findMatchingSchema($item);
-                if ($schemaRef !== null) {
-                    yield $this->indentedListItem($depth + 1, "@s:$schemaRef");
-                } else {
-                    yield from $this->encodeObjectAsListItem($item, $depth + 1);
-                }
-            } elseif (is_array($item) && $this->isSequentialArray($item)) {
-                if (empty($item)) {
-                    yield $this->indentedListItem($depth + 1, '[]');
-                } elseif ($this->isArrayOfPrimitives($item)) {
-                    $subHeader = $this->formatHeader(count($item), null);
-                    $values = $this->encodeAndJoinPrimitives($item);
-                    yield $this->indentedListItem($depth + 1, "$subHeader $values");
-                }
+            yield from $this->encodeListItem($item, $depth + 1);
+        }
+    }
+
+    # Every value has a form as a dash item: a value with none would leave the list shorter without a word
+    private function encodeListItem(mixed $item, int $depth): \Generator {
+        if ($item instanceof \stdClass) {
+            if ($this->isEmptyObject($item)) {
+                yield $this->indentedListItem($depth, '{}');
+                return;
             }
+            $item = (array)$item;
+        }
+        if ($this->isPrimitive($item)) {
+            yield $this->indentedListItem($depth, $this->encodePrimitive($item));
+        } elseif (is_array($item) && !$this->isSequentialArray($item)) {
+            $schemaRef = $this->findMatchingSchema($item);
+            if ($schemaRef !== null) {
+                yield $this->indentedListItem($depth, "@s:$schemaRef");
+            } else {
+                yield from $this->encodeObjectAsListItem($item, $depth);
+            }
+        } elseif (is_array($item) && empty($item)) {
+            yield $this->indentedListItem($depth, '[]');
+        } elseif (is_array($item) && $this->isArrayOfPrimitives($item)) {
+            $subHeader = $this->formatHeader(count($item), null);
+            $values = $this->encodeAndJoinPrimitives($item);
+            yield $this->indentedListItem($depth, "$subHeader $values");
+        } elseif (is_array($item)) {
+            yield $this->indentedListItem($depth, $this->formatHeader(count($item), null));
+            foreach ($item as $nested) {
+                yield from $this->encodeListItem($nested, $depth + 1);
+            }
+        } else {
+            throw new \InvalidArgumentException('SCON cannot write a ' . get_debug_type($item));
         }
     }
 
@@ -332,8 +354,14 @@ class Encoder {
         $rest = array_slice($obj, 1, null, true);
 
         $encodedKey = $this->encodeKey($firstKey);
+        $emptyObject = $this->isEmptyObject($firstVal);
+        if (!$emptyObject && $firstVal instanceof \stdClass) {
+            $firstVal = (array)$firstVal;
+        }
 
-        if ($this->isPrimitive($firstVal)) {
+        if ($emptyObject) {
+            yield $this->indentedListItem($depth, "$encodedKey: {}");
+        } elseif ($this->isPrimitive($firstVal)) {
             yield $this->indentedListItem($depth, "$encodedKey: " . $this->encodePrimitive($firstVal));
         } elseif (is_array($firstVal) && $this->isSequentialArray($firstVal) && empty($firstVal)) {
             yield $this->indentedListItem($depth, "$encodedKey: []");

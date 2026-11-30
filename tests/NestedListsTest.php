@@ -1,0 +1,47 @@
+<?php # tests/NestedListsTest.php
+# Lists with empty objects or other lists keep every element: php tests/NestedListsTest.php
+
+foreach (['TreeHash', 'Encoder', 'Decoder', 'Minifier', 'SchemaRegistry', 'Validator', 'Scon'] as $f) require_once __DIR__ . "/../src/$f.php";
+
+use Scon\Scon;
+
+$checks = 0;
+$failed = 0;
+$plain = function (mixed $v) use (&$plain): mixed {
+    if ($v instanceof \stdClass) $v = (array)$v;
+    return is_array($v) ? array_map($plain, $v) : $v;
+};
+$expect = function (string $name, mixed $want, mixed $got) use (&$checks, &$failed): void {
+    $checks++;
+    if ($want === $got) return;
+    $failed++;
+    echo "FAIL $name: " . json_encode($want) . ' -> ' . json_encode($got) . "\n";
+};
+$trip = fn(string $name, mixed $data) => $expect($name, $plain($data), $plain(Scon::decode(Scon::encode($data))));
+
+$trip('empty object and empty list', ['l' => [new \stdClass, []]]);
+$trip('lists inside a list', ['l' => [[1, 2], [[3], [4, 5]]]]);
+$trip('objects in a list inside a list', ['l' => [[['a' => 1], ['a' => 2]]]]);
+$trip('mixed items', ['l' => [1, new \stdClass, 'x', [[]]]]);
+$trip('nested root list', [[[1], [2, [3]]]]);
+$trip('object with data in a list', ['l' => [(object)['a' => 1]]]);
+$trip('first field is an empty object', ['l' => [['a' => new \stdClass, 'b' => 1]]]);
+
+mt_srand(8785);
+$random = function (int $depth) use (&$random): mixed {
+    $kind = mt_rand(0, $depth > 3 ? 3 : 6);
+    if ($kind === 0) return mt_rand(-1000, 1000);
+    if ($kind === 1) return ['', 'x', 'a: b', 'true', '12', 'two words', '[x]', '{y}', '- z'][mt_rand(0, 8)];
+    if ($kind === 2) return (bool)mt_rand(0, 1);
+    if ($kind === 3) return null;
+    $out = [];
+    for ($i = 0, $n = mt_rand(0, 3); $i < $n; $i++) {
+        if ($kind === 4) $out['k' . $i] = $random($depth + 1);
+        else $out[] = $random($depth + 1);
+    }
+    return $out;
+};
+for ($i = 0; $i < 5000; $i++) $trip("random $i", ['r' => $random(0), 'l' => [$random(1), $random(1)]]);
+
+echo $failed ? "$failed of $checks checks failed\n" : "OK $checks checks\n";
+exit($failed ? 1 : 0);
