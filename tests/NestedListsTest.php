@@ -27,6 +27,13 @@ $trip('nested root list', [[[1], [2, [3]]]]);
 $trip('object with data in a list', ['l' => [(object)['a' => 1]]]);
 $trip('first field is an empty object', ['l' => [['a' => new \stdClass, 'b' => 1]]]);
 
+# Another language must read the same type, so the text must say it is a list: PHP alone cannot tell a list from an object with the keys 0, 1, 2
+$checks++;
+if (preg_match('/^\s*0(\[|:)/m', Scon::encode(['l' => [['k' => [[1]]]]]))) {
+    $failed++;
+    echo "FAIL a list in the first field of an item is written as an object\n";
+}
+
 mt_srand(8785);
 $random = function (int $depth) use (&$random): mixed {
     $kind = mt_rand(0, $depth > 3 ? 3 : 6);

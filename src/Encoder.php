@@ -369,6 +369,12 @@ class Encoder {
             $hdr = $this->formatHeader(count($firstVal), null);
             $vals = $this->encodeAndJoinPrimitives($firstVal);
             yield $this->indentedListItem($depth, "$encodedKey$hdr $vals");
+        } elseif (is_array($firstVal) && $this->isSequentialArray($firstVal)) {
+            # Written as a list: as a block of keys, another language reads it back as an object with the keys 0, 1, 2
+            yield $this->indentedListItem($depth, $encodedKey . $this->formatHeader(count($firstVal), null));
+            foreach ($firstVal as $nested) {
+                yield from $this->encodeListItem($nested, $depth + 1);
+            }
         } elseif (is_array($firstVal)) {
             yield $this->indentedListItem($depth, "$encodedKey:");
             yield from $this->encodeObject($firstVal, $depth + 2);
