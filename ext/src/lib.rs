@@ -149,19 +149,26 @@ fn zval_to_value(z: &Zval, depth: usize) -> Result<Value, String> {
             }
             Ok(Value::Array(list))
         } else {
-            let mut map = SconMap::default();
-            for (key, item) in ht.iter() {
-                let name = match key {
-                    ArrayKey::Long(n) => n.to_string(),
-                    ArrayKey::String(name) => name,
-                };
-                map.insert(name.into(), zval_to_value(item, depth + 1)?);
-            }
-            Ok(Value::Object(map))
+            table_to_object(ht, depth)
         }
+    } else if let Some(obj) = z.object().filter(|o| o.get_class_name().is_ok_and(|n| n == "stdClass")) {
+        // stdClass is how PHP says "object", also when it is empty
+        table_to_object(obj.get_properties().map_err(|_| "the object cannot be read".to_string())?, depth)
     } else {
-        Err("only null, bool, int, float, string and array can be encoded".into())
+        Err("only null, bool, int, float, string, array and stdClass can be encoded".into())
     }
+}
+
+fn table_to_object(ht: &ZendHashTable, depth: usize) -> Result<Value, String> {
+    let mut map = SconMap::default();
+    for (key, item) in ht.iter() {
+        let name = match key {
+            ArrayKey::Long(n) => n.to_string(),
+            ArrayKey::String(name) => name,
+        };
+        map.insert(name.into(), zval_to_value(item, depth + 1)?);
+    }
+    Ok(Value::Object(map))
 }
 
 // A PHP array is a list when its keys are 0, 1, 2, ... in order; an empty one is written as a list

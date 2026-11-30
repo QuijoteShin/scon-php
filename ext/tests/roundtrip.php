@@ -24,10 +24,12 @@ for ($i = 0; $i < 5000; $i++) $cases[] = ['root' => value(0, $keys, $scalars), '
 
 # What cannot be written is refused, never turned into null
 $self = []; $self['me'] = &$self;
-foreach (['not utf-8' => ['a' => "\xff"], 'object' => ['a' => new stdClass()], 'self reference' => $self] as $label => $bad) {
+foreach (['not utf-8' => ['a' => "\xff"], 'object of a class' => ['a' => new ArrayObject([1])], 'self reference' => $self] as $label => $bad) {
     try { scon_encode($bad); echo "FAIL accepted {$label}\n"; exit(1); } catch (\Exception $e) {}
 }
 if (scon_decode(scon_encode(['007' => 1, '200' => 2, '-5' => 3])) !== ['007' => 1, 200 => 2, -5 => 3]) { echo "FAIL numeric keys\n"; exit(1); }
+
+if (scon_decode(scon_encode(['e' => new stdClass(), 'o' => (object)['a' => 1], 'l' => [new stdClass(), (object)['b' => 2]]])) !== ['e' => [], 'o' => ['a' => 1], 'l' => [[], ['b' => 2]]] || !str_contains(scon_encode(['e' => new stdClass()]), 'e: {}')) { echo "FAIL stdClass\n"; exit(1); }
 
 $decoders = [
     'decode' => fn(string $t) => scon_decode($t),
