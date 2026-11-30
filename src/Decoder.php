@@ -588,7 +588,7 @@ class Decoder {
             $braceEnd = $this->findFieldsEnd($content, $braceStart);
             if ($braceEnd !== false) {
                 $fieldsContent = substr($content, $braceStart + 1, $braceEnd - $braceStart - 1);
-                $fields = $this->parseDelimitedValues($fieldsContent, $delimiter);
+                $fields = $this->parseDelimitedValues($fieldsContent, $delimiter, [$this, 'parseFieldName']);
                 $colonIndex = strpos($content, self::COLON, $braceEnd);
             }
         }
@@ -610,7 +610,13 @@ class Decoder {
         ];
     }
 
-    private function parseDelimitedValues(string $input, string $delimiter): array {
+    # A column name is always text: read as a value, one called "true" or "null" would stop being its own name
+    private function parseFieldName(string $token): string {
+        return $token !== '' && $token[0] === self::DOUBLE_QUOTE ? $this->parseStringLiteral($token) : $token;
+    }
+
+    private function parseDelimitedValues(string $input, string $delimiter, ?callable $parse = null): array {
+        $parse ??= [$this, 'parsePrimitive'];
         $values = [];
         $buffer = '';
         $inQuotes = false;
@@ -638,7 +644,7 @@ class Decoder {
             }
 
             if ($char === $delimiter && !$inQuotes && $braceDepth === 0) {
-                $values[] = $this->parsePrimitive(trim($buffer));
+                $values[] = $parse(trim($buffer));
                 $buffer = '';
                 continue;
             }
@@ -647,7 +653,7 @@ class Decoder {
         }
 
         if ($buffer !== '' || count($values) > 0) {
-            $values[] = $this->parsePrimitive(trim($buffer));
+            $values[] = $parse(trim($buffer));
         }
 
         return $values;
