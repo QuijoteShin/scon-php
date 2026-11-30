@@ -1,5 +1,5 @@
 <?php # tests/NestedListsTest.php
-# Lists with empty objects or other lists keep every element: php tests/NestedListsTest.php
+# Lists with empty objects or other lists keep every element, and an integer out of range stays text: php tests/NestedListsTest.php
 
 foreach (['TreeHash', 'Encoder', 'Decoder', 'Minifier', 'SchemaRegistry', 'Validator', 'Scon'] as $f) require_once __DIR__ . "/../src/$f.php";
 
@@ -42,6 +42,9 @@ $random = function (int $depth) use (&$random): mixed {
     return $out;
 };
 for ($i = 0; $i < 5000; $i++) $trip("random $i", ['r' => $random(0), 'l' => [$random(1), $random(1)]]);
+
+foreach (['9223372036854775808', '-9223372036854775809', '123456789012345678901234567890'] as $big) $expect("integer $big stays text", $big, Scon::decode("v: $big")['v']);
+$expect('largest integer stays integer', PHP_INT_MAX, Scon::decode('v: ' . PHP_INT_MAX)['v']);
 
 echo $failed ? "$failed of $checks checks failed\n" : "OK $checks checks\n";
 exit($failed ? 1 : 0);

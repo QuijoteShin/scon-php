@@ -673,7 +673,10 @@ class Decoder {
                 # Negative zero by sign, not 1/$num: PHP 8 throws DivisionByZeroError on 1/0.0
                 return ($num === 0.0 && $trimmed[0] === '-') ? 0 : $num;
             }
-            return intval($trimmed);
+            # intval stops at the largest integer without a word: a longer one stays the text it was
+            $integer = intval($trimmed);
+            if (($integer === PHP_INT_MAX || $integer === PHP_INT_MIN) && ltrim($trimmed, '+') !== (string)$integer) return $trimmed;
+            return $integer;
         }
 
         return $trimmed;
