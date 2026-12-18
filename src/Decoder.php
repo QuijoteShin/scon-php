@@ -3,6 +3,10 @@
 namespace Scon;
 
 use RuntimeException;
+# Imported by name: an unqualified call inside a namespace is looked up on every call and never
+# compiled to the engine's own instructions (strlen, count, is_array...)
+use function array_combine, count, explode, intval, is_array, is_numeric, ltrim, preg_match, str_contains,
+    str_replace, str_starts_with, strcspn, strlen, strpos, strspn, strtr, substr, substr_compare, substr_count, trim;
 
 class Decoder {
 
@@ -22,12 +26,48 @@ class Decoder {
     const BACKSLASH = '\\';
     const SEMICOLON = ';';
 
+    # What classify() finds at the start of a line or of a list item
+    private const NOT_A_FIELD = 0;
+    private const KEYED_HEADER = 1;
+    private const PAIR = 2;
+    private const QUOTED_PAIR = 3;
+    private const BARE_HEADER = 4;
+
+    # The characters trim() removes
+    private const BLANK = [' ' => 1, "\t" => 1, "\n" => 1, "\r" => 1, "\0" => 1, "\x0B" => 1];
+    private const BLANKS = " \t\n\r\0\x0B";
+    # The characters PCRE's \s matches
+    private const SPACES = " \t\n\v\f\r";
+    # First character of a value: 1 blank, 2 quoted, 3 may be a number, 4 may be a literal; none of these is plain text
+    private const VALUE_START = [
+        ' ' => 1, "\t" => 1, "\n" => 1, "\r" => 1, "\0" => 1, "\x0B" => 1,
+        '"' => 2,
+        '0' => 3, '1' => 3, '2' => 3, '3' => 3, '4' => 3, '5' => 3, '6' => 3, '7' => 3, '8' => 3, '9' => 3, '+' => 3, '-' => 3, '.' => 3,
+        't' => 4, 'f' => 4, 'n' => 4, '[' => 4, '{' => 4,
+    ];
+    # First character of a line that may be something else than a body line starting with its key
+    private const LINE_START = ['#' => 1, '@' => 1, 's' => 1, 'r' => 1, "\t" => 1, "\r" => 1, "\0" => 1, "\x0B" => 1];
+
     private int $indent;
     private bool $indentAutoDetect;
     private bool $strict;
     private bool $associative; # true=arrays (default, like json_decode(...,true)), false=stdClass for objects
     private SchemaRegistry $registry;
     private array $directives;
+
+    # Body lines as parallel arrays: one array per line costs more than the parsing itself
+    private array $depths = [];
+    private array $contents = [];
+    private int $lineCount = 0;
+    # Index of the first line a decode* method left unread, so no caller walks its lines again
+    private int $pos = 0;
+    # The inline text being read, with the offset of the closer of each of its { and [, and for the few
+    # openers whose span leaves the other kind unbalanced, by how much
+    private string $text = '';
+    private array $partner = [];
+    private array $skew = [];
+    # Resolved references of this document by their text: the same @s:name comes back hundreds of times
+    private array $resolved = [];
 
     public function __construct(array $options = []) {
         # Si indent no se provee explícitamente, auto-detectar del documento
@@ -49,111 +89,149 @@ class Decoder {
 
     # Decode SCON string to PHP array (or mixed when associative=false)
     public function decode(string $sconString): array|object {
+        $this->resolved = [];
+
         # Expand if minified
+        $levels = null;
+        $unit = 1;
         if ($this->isMinified($sconString)) {
-            $sconString = $this->expandMinified($sconString);
-        }
-
-        # Auto-detect indent: buscar primera línea que empiece con espacios
-        if ($this->indentAutoDetect) {
-            if (preg_match('/\n( +)\S/', $sconString, $m)) {
-                $this->indent = strlen($m[1]);
+            # Straight to lines and levels: the indented text grows with the square of the nesting
+            $lines = Minifier::expandLines($sconString, $levels);
+            $unit = $this->indent;
+            # Auto-detect indent: buscar primera línea que empiece con espacios
+            if ($this->indentAutoDetect) {
+                foreach ($levels as $n => $level) {
+                    if ($n > 0 && $level > 0) {
+                        $this->indent = $level * $unit;
+                        break;
+                    }
+                }
+                $this->indentAutoDetect = false;
             }
-            $this->indentAutoDetect = false;
+        } else {
+            # Auto-detect indent: buscar primera línea que empiece con espacios
+            if ($this->indentAutoDetect) {
+                if (preg_match('/\n( +)\S/', $sconString, $m)) {
+                    $this->indent = strlen($m[1]);
+                }
+                $this->indentAutoDetect = false;
+            }
+            $lines = explode("\n", $sconString);
         }
 
-        $lines = explode("\n", $sconString);
-        $parsedLines = [];
-        $bodyStart = 0;
+        $indent = $this->indent;
+        $depths = [];
+        $contents = [];
 
         # First pass: extract header, directives, and definitions
         foreach ($lines as $lineNum => $line) {
-            $trimmed = trim($line);
+            if ($levels === null) {
+                $indented = $line;
+                $line = ltrim($line, ' ');
+                $spaces = strlen($indented) - strlen($line);
+                if ($line === '') continue;
+            } else {
+                $spaces = $levels[$lineNum] * $unit;
+            }
 
-            # Skip empty lines and comments
-            if ($trimmed === '' || $trimmed[0] === '#') {
-                # Check for header
-                if (str_starts_with($trimmed, '#!scon/')) {
+            if (isset(self::LINE_START[$line[0]])) {
+                $trimmed = trim($line);
+
+                # Skip empty lines and comments
+                if ($trimmed === '') continue;
+                $first = $trimmed[0];
+                if ($first === '#') continue;
+
+                if ($first === '@') {
+                    # Directives (@@)
+                    if (str_starts_with($trimmed, '@@')) {
+                        $this->parseDirective($trimmed);
+                        continue;
+                    }
+                    # @use import (deferred - store for later)
+                    if (str_starts_with($trimmed, '@use ')) {
+                        $this->directives['imports'][] = $trimmed;
+                        continue;
+                    }
+                } elseif (($first === 's' || $first === 'r') && (($trimmed[1] ?? '') === ':' || str_starts_with($trimmed, 'sec:'))
+                    && preg_match('/^(s|r|sec):(\S+)\s+/', $trimmed, $m)) {
+                    $defStr = substr($trimmed, strlen($m[0]));
+                    if ($m[1] === 'r') {
+                        # Response group definition (r:name ...)
+                        $def = $this->parseResponseGroup($defStr);
+                    } else {
+                        # Schema definition (s:name ...) or security group definition (sec:name ...)
+                        $def = $this->parseInlineText($defStr);
+                        if (!is_array($def)) $def = [];
+                    }
+                    $this->registry->register($m[1], $m[2], $def);
+                    $this->resolved = [];
                     continue;
                 }
-                continue;
-            }
 
-            # Directives (@@)
-            if (str_starts_with($trimmed, '@@')) {
-                $this->parseDirective($trimmed);
-                continue;
-            }
-
-            # Schema definition (s:name ...)
-            if (preg_match('/^s:(\S+)\s+/', $trimmed, $m)) {
-                $name = $m[1];
-                $defStr = substr($trimmed, strlen($m[0]));
-                $def = $this->parseInlineValue($defStr);
-                $this->registry->register('s', $name, is_array($def) ? $def : []);
-                continue;
-            }
-
-            # Response group definition (r:name ...)
-            if (preg_match('/^r:(\S+)\s+/', $trimmed, $m)) {
-                $name = $m[1];
-                $defStr = substr($trimmed, strlen($m[0]));
-                $def = $this->parseResponseGroup($defStr);
-                $this->registry->register('r', $name, $def);
-                continue;
-            }
-
-            # Security group definition (sec:name ...)
-            if (preg_match('/^sec:(\S+)\s+/', $trimmed, $m)) {
-                $name = $m[1];
-                $defStr = substr($trimmed, strlen($m[0]));
-                $def = $this->parseInlineValue($defStr);
-                $this->registry->register('sec', $name, is_array($def) ? $def : []);
-                continue;
-            }
-
-            # @use import (deferred - store for later)
-            if (str_starts_with($trimmed, '@use ')) {
-                $this->directives['imports'][] = $trimmed;
-                continue;
+                if ($levels === null) {
+                    if ($line[0] === "\t") {
+                        throw new RuntimeException("Tabs not allowed for indentation");
+                    }
+                    $line = ltrim($line);
+                }
             }
 
             # Body line - parse normally
-            $depth = $this->calculateDepth($line);
-            $content = ltrim($line);
-            $parsedLines[] = [
-                'depth' => $depth,
-                'content' => $content,
-                'lineNum' => $lineNum
-            ];
+            if ($indent === 1) {
+                $depth = $spaces;
+            } else {
+                if ($indent > 0 && $spaces % $indent !== 0) {
+                    throw new RuntimeException("Invalid indentation: $spaces spaces (indent=$indent)");
+                }
+                $depth = $indent > 0 ? $spaces / $indent : 0;
+            }
+            $depths[] = $depth;
+            $contents[] = $line;
         }
 
-        if (empty($parsedLines)) {
+        $this->depths = $depths;
+        $this->contents = $contents;
+        $this->lineCount = count($contents);
+
+        try {
+            return $this->decodeBody();
+        } finally {
+            $this->depths = [];
+            $this->contents = [];
+            $this->resolved = [];
+        }
+    }
+
+    private function decodeBody(): array|object {
+        if ($this->lineCount === 0) {
             return [];
         }
 
         # Second pass: parse body with ref resolution
-        $first = $parsedLines[0];
+        $first = $this->contents[0];
+        $kind = $this->classify($first, $at);
 
-        if ($this->isArrayHeader($first['content'])) {
-            $header = $this->parseArrayHeader($first['content']);
-            if ($header['key'] === null) {
-                return $this->decodeArrayFromHeader(0, $parsedLines);
-            }
-            # Has a key prefix (e.g. tags[3]:) — fall through to decodeObject
+        if ($kind === self::BARE_HEADER) {
+            return $this->decodeArray(0, $this->depths[0], $this->parseArrayHeader($first, 0));
+        }
+        # A header with a key prefix (e.g. tags[3]:) is a field of the root object. Read here too:
+        # a first line indented deeper than the root is skipped below, and its header must still be well formed
+        if ($kind === self::KEYED_HEADER) {
+            $this->parseArrayHeader($first, $at);
         }
 
         # Explicit empty object marker
-        if (count($parsedLines) === 1 && $first['content'] === '{}') {
+        if ($this->lineCount === 1 && $first === '{}') {
             return $this->associative ? [] : new \stdClass();
         }
 
-        if (count($parsedLines) === 1 && !$this->isKeyValueLine($first['content'])) {
-            $val = $this->parsePrimitive($first['content']);
+        if ($this->lineCount === 1 && $kind === self::NOT_A_FIELD) {
+            $val = $this->parsePrimitive($first);
             return is_array($val) ? $val : [$val];
         }
 
-        $result = $this->decodeObject(0, $parsedLines, 0);
+        $result = $this->decodeObject(0, 0);
         return $this->associative ? $result : (object)$result;
     }
 
@@ -168,91 +246,185 @@ class Decoder {
         }
     }
 
+
     # Parse response group inline: {200:"desc" @s:ok, 400:"desc" @s:err}
     private function parseResponseGroup(string $input): array {
         $input = trim($input);
         if ($input[0] !== self::OPEN_BRACE) return [];
 
-        $inner = $this->extractBraceContent($input);
-        $result = [];
-        $parts = $this->splitTopLevel($inner, self::COMMA);
+        $saved = $this->openInline($input);
+        try {
+            $result = [];
+            $close = $this->partner[0] ?? 0;
+            $bounds = $close > 0 ? $this->splitTopLevel(1, $close) : [];
 
-        foreach ($parts as $part) {
-            $part = trim($part);
-            # Pattern: 200:"description" @s:schemaName {overrides}
-            if (preg_match('/^(\d+):("(?:[^"\\\\]|\\\\.)*")\s*(?:@s:(\S+))?\s*(.*)$/', $part, $m)) {
-                $code = $m[1];
-                $desc = $this->parseStringLiteral($m[2]);
-                $entry = ['description' => $desc];
-                if (!empty($m[3])) {
-                    $entry['schemaRef'] = $m[3];
-                }
-                if (!empty($m[4])) {
-                    $overridesStr = trim($m[4]);
-                    if ($overridesStr !== '' && $overridesStr[0] === self::OPEN_BRACE) {
-                        $entry['overrides'] = $this->parseInlineValue($overridesStr);
+            for ($k = 0, $count = count($bounds); $k < $count; $k += 2) {
+                $from = $bounds[$k];
+                $to = $bounds[$k + 1];
+                $from += strspn($input, self::BLANKS, $from, $to - $from);
+                while ($to > $from && isset(self::BLANK[$input[$to - 1]])) $to--;
+                $part = substr($input, $from, $to - $from);
+                # Pattern: 200:"description" @s:schemaName {overrides}
+                if (preg_match('/^(\d+):("(?:[^"\\\\]|\\\\.)*")\s*(?:@s:(\S+))?\s*(.*)$/', $part, $m)) {
+                    $code = $m[1];
+                    $desc = $this->parseStringLiteral($m[2]);
+                    $entry = ['description' => $desc];
+                    if (!empty($m[3])) {
+                        $entry['schemaRef'] = $m[3];
                     }
+                    if (!empty($m[4])) {
+                        $at = $to - strlen($m[4]);
+                        $at += strspn($input, self::BLANKS, $at, $to - $at);
+                        if ($at < $to && $input[$at] === self::OPEN_BRACE) {
+                            $entry['overrides'] = str_contains($m[3], self::DOUBLE_QUOTE)
+                                ? $this->parseDetached($at, $to)
+                                : $this->parseInlineValue($at, $to);
+                        }
+                    }
+                    $result[$code] = $entry;
                 }
-                $result[$code] = $entry;
             }
-        }
 
-        return $result;
+            return $result;
+        } finally {
+            [$this->text, $this->partner, $this->skew] = $saved;
+        }
     }
 
     # Parse inline value: {key:val, key2:val2} or [a, b, c] or primitive
-    private function parseInlineValue(string $input): mixed {
-        $input = trim($input);
-        if ($input === '') return '';
+    private function parseInlineText(string $input): mixed {
+        $saved = $this->openInline($input);
+        try {
+            return $this->parseInlineValue(0, strlen($input));
+        } finally {
+            [$this->text, $this->partner, $this->skew] = $saved;
+        }
+    }
+
+    # Inline values are read in place, by offsets into the one text, and the closer of every { and [ is
+    # found once for all of it: a copy and a scan per level of nesting cost the depth times the input
+    private function openInline(string $text): array {
+        $saved = [$this->text, $this->partner, $this->skew];
+        $partner = [];
+        $skew = [];
+        # Each kind is matched without looking at the other, as the readers below count them
+        $braces = [];
+        $brackets = [];
+        $braceTop = 0;
+        $bracketTop = 0;
+        $braceCount = 0;
+        $bracketCount = 0;
+        $len = strlen($text);
+        $i = 0;
+
+        while (true) {
+            $i += strcspn($text, '"{}[]', $i);
+            if ($i >= $len) break;
+            $char = $text[$i];
+            if ($char === self::DOUBLE_QUOTE) {
+                $close = $this->findClosingQuote($text, $i);
+                if ($close === -1) break;
+                $i = $close + 1;
+                continue;
+            }
+            if ($char === self::OPEN_BRACE) {
+                $braces[$braceTop++] = $i;
+                $braces[$braceTop++] = $bracketCount;
+                $braceCount++;
+            } elseif ($char === self::OPEN_BRACKET) {
+                $brackets[$bracketTop++] = $i;
+                $brackets[$bracketTop++] = $braceCount;
+                $bracketCount++;
+            } elseif ($char === self::CLOSE_BRACE) {
+                $braceCount--;
+                if ($braceTop > 0) {
+                    $drift = $bracketCount - $braces[--$braceTop];
+                    $open = $braces[--$braceTop];
+                    $partner[$open] = $i;
+                    if ($drift !== 0) $skew[$open] = $drift;
+                }
+            } else {
+                $bracketCount--;
+                if ($bracketTop > 0) {
+                    $drift = $braceCount - $brackets[--$bracketTop];
+                    $open = $brackets[--$bracketTop];
+                    $partner[$open] = $i;
+                    if ($drift !== 0) $skew[$open] = $drift;
+                }
+            }
+            $i++;
+        }
+
+        $this->text = $text;
+        $this->partner = $partner;
+        $this->skew = $skew;
+        return $saved;
+    }
+
+    # A quote before this span was plain text to the reader that got here and an opening quote when the
+    # closers were matched, so the span is read as a text of its own
+    private function parseDetached(int $from, int $to): mixed {
+        return $this->parseInlineText(substr($this->text, $from, $to - $from));
+    }
+
+    private function parseInlineValue(int $from, int $to): mixed {
+        $text = $this->text;
+        $from += strspn($text, self::BLANKS, $from, $to - $from);
+        while ($to > $from && isset(self::BLANK[$text[$to - 1]])) $to--;
+        if ($from >= $to) return '';
+        $char = $text[$from];
 
         # Object
-        if ($input[0] === self::OPEN_BRACE) {
-            $inner = $this->extractBraceContent($input);
-            return $this->parseInlineObject($inner);
+        if ($char === self::OPEN_BRACE) {
+            $close = $this->partner[$from] ?? $to;
+            return $close < $to ? $this->parseInlineObject($from + 1, $close) : [];
         }
 
         # Array
-        if ($input[0] === self::OPEN_BRACKET) {
-            $close = $this->findMatchingBracket($input, 0);
-            if ($close !== false) {
-                $inner = substr($input, 1, $close - 1);
-                $items = $this->splitTopLevel($inner, self::COMMA);
-                return array_map(fn($i) => $this->parseInlineValue(trim($i)), $items);
+        if ($char === self::OPEN_BRACKET) {
+            $close = $this->partner[$from] ?? $to;
+            if ($close < $to) {
+                $bounds = $this->splitTopLevel($from + 1, $close);
+                $items = [];
+                for ($k = 0, $count = count($bounds); $k < $count; $k += 2) {
+                    $items[] = $this->parseInlineValue($bounds[$k], $bounds[$k + 1]);
+                }
+                return $items;
             }
         }
 
         # Reference
-        if (str_starts_with($input, '@s:') || str_starts_with($input, '@r:') || str_starts_with($input, '@sec:')) {
-            return $this->resolveReference($input);
+        if ($char === '@' && $this->referenceType($from, $to) !== null) {
+            return $this->resolveReferenceAt($from, $to);
         }
 
-        return $this->parsePrimitive($input);
+        return $this->parsePrimitive(substr($text, $from, $to - $from));
     }
 
     # Parse inline object: key:val, key2:val2
-    private function parseInlineObject(string $inner): array {
+    private function parseInlineObject(int $from, int $to): array {
+        $text = $this->text;
         $result = [];
-        $parts = $this->splitTopLevel($inner, self::COMMA);
+        $bounds = $this->splitTopLevel($from, $to);
 
-        foreach ($parts as $part) {
-            $part = trim($part);
-            if ($part === '') continue;
+        for ($k = 0, $count = count($bounds); $k < $count; $k += 2) {
+            $start = $bounds[$k];
+            $end = $bounds[$k + 1];
+            $start += strspn($text, self::BLANKS, $start, $end - $start);
+            if ($start >= $end) continue;
 
             # Find the key:value separator
-            $colonPos = $this->findKeyColon($part);
-            if ($colonPos === false) continue;
-
-            $key = trim(substr($part, 0, $colonPos));
-            $val = trim(substr($part, $colonPos + 1));
+            $colonPos = $this->findKeyColon($start, $end);
+            if ($colonPos === -1) continue;
 
             # Unquote key if needed
-            $key = $this->parseStringLiteral($key);
+            $key = $this->parseStringLiteral(substr($text, $start, $colonPos - $start));
 
             # Dot-notation key: expand to nested structure
             if (str_contains($key, '.')) {
-                $this->setDotPath($result, $key, $this->parseInlineValue($val));
+                $this->setDotPath($result, $key, $this->parseInlineValue($colonPos + 1, $end));
             } else {
-                $result[$key] = $this->parseInlineValue($val);
+                $result[$key] = $this->parseInlineValue($colonPos + 1, $end);
             }
         }
 
@@ -261,10 +433,39 @@ class Decoder {
 
     # Resolve @type:name reference, optionally with overrides
     private function resolveReference(string $refStr): mixed {
+        $value = $this->resolved[$refStr] ?? null;
+        if ($value === null) {
+            $saved = $this->openInline($refStr);
+            try {
+                $value = $this->resolveReferenceAt(0, strlen($refStr));
+            } finally {
+                [$this->text, $this->partner, $this->skew] = $saved;
+            }
+            if (is_array($value)) $this->resolved[$refStr] = $value;
+        }
+
+        return $value;
+    }
+
+    # s, r or sec when the span starts with @s: @r: or @sec:
+    private function referenceType(int $from, int $to): ?string {
+        $text = $this->text;
+        $second = $text[$from + 1] ?? '';
+        if ($second === 'r') $type = 'r';
+        elseif ($second !== 's') return null;
+        elseif (($text[$from + 2] ?? '') === 'e') $type = 'sec';
+        else $type = 's';
+        $prefix = "@$type:";
+        return $from + strlen($prefix) <= $to && substr_compare($text, $prefix, $from, strlen($prefix)) === 0 ? $type : null;
+    }
+
+    private function resolveReferenceAt(int $from, int $to): mixed {
+        $text = $this->text;
+
         # Parse: @type:name {overrides} or @s:a | @s:b (polymorphic)
-        if (str_contains($refStr, ' | ')) {
+        if (substr_count($text, ' | ', $from, $to - $from) > 0) {
             $refs = [];
-            foreach (explode(' | ', $refStr) as $r) {
+            foreach (explode(' | ', substr($text, $from, $to - $from)) as $r) {
                 $r = trim($r);
                 if (preg_match('/^@(s|r|sec):(\S+)/', $r, $m)) {
                     $refs[] = ['type' => $m[1], 'name' => $m[2]];
@@ -273,20 +474,27 @@ class Decoder {
             return $this->registry->resolvePolymorphic($refs);
         }
 
-        if (preg_match('/^@(s|r|sec):(\S+)\s*(.*)$/', $refStr, $m)) {
-            $type = $m[1];
-            $name = $m[2];
-            $rest = trim($m[3] ?? '');
-
-            if ($rest !== '' && $rest[0] === self::OPEN_BRACE) {
-                $overrides = $this->parseInlineValue($rest);
-                return $this->registry->resolveWithOverride($type, $name, is_array($overrides) ? $overrides : []);
-            }
-
-            return $this->registry->resolve($type, $name);
+        $type = $this->referenceType($from, $to);
+        if ($type !== null) {
+            $nameAt = $from + strlen($type) + 2;
+            $nameEnd = $nameAt + strcspn($text, self::SPACES, $nameAt, $to - $nameAt);
+        }
+        if ($type === null || $nameEnd === $nameAt) {
+            return substr($text, $from, $to - $from);
         }
 
-        return $refStr;
+        $name = substr($text, $nameAt, $nameEnd - $nameAt);
+        $rest = $nameEnd + strspn($text, self::SPACES, $nameEnd, $to - $nameEnd);
+        $rest += strspn($text, self::BLANKS, $rest, $to - $rest);
+
+        if ($rest < $to && $text[$rest] === self::OPEN_BRACE) {
+            $overrides = str_contains($name, self::DOUBLE_QUOTE)
+                ? $this->parseDetached($rest, $to)
+                : $this->parseInlineValue($rest, $to);
+            return $this->registry->resolveWithOverride($type, $name, is_array($overrides) ? $overrides : []);
+        }
+
+        return $this->registry->resolve($type, $name);
     }
 
     # Check if string is minified (contains ; but no newlines in non-quoted areas)
@@ -294,269 +502,223 @@ class Decoder {
         return !str_contains($str, "\n") && str_contains($str, self::SEMICOLON);
     }
 
-    # Expand minified SCON to indented format (delegates to Minifier)
-    private function expandMinified(string $input): string {
-        return Minifier::expand($input, $this->indent);
-    }
-
     # --- TOON-compatible body parsing ---
 
-    private function calculateDepth(string $line): int {
-        $spaces = 0;
-        $len = strlen($line);
-        for ($i = 0; $i < $len; $i++) {
-            if ($line[$i] === ' ') {
-                $spaces++;
-            } elseif ($line[$i] === "\t") {
-                throw new RuntimeException("Tabs not allowed for indentation");
-            } else {
-                break;
+    # $item is the text of a list item after its "- ": the first field of an object whose other fields
+    # follow on the lines below at $baseDepth (same indent as content after "- "), up to the next item
+    private function decodeObject(int $baseDepth, int $i, ?string $item = null): array {
+        $depths = $this->depths;
+        $contents = $this->contents;
+        $n = $this->lineCount;
+        $result = [];
+        $content = $item;
+        $first = $item !== null;
+
+        while (true) {
+            if ($content === null) {
+                if ($i >= $n) break;
+                $depth = $depths[$i];
+                if ($depth < $baseDepth) break;
+                if ($depth > $baseDepth) { $i++; continue; }
+                $content = $contents[$i];
+                if ($item !== null && $content[0] === '-' && ($content[1] ?? '') === ' ') break;
             }
+
+            $kind = $this->classify($content, $at);
+
+            if ($kind === self::KEYED_HEADER) {
+                # Array header
+                # As first value of a list item (- k[2]: 1, 2 / - k[2]{a}: rows / - k[2]: dash items) its rows
+                # sit at $baseDepth, the same depth as the sibling fields, so resume after the rows by count
+                $header = $this->parseArrayHeader($content, $at);
+                $result[$header[0]] = $this->decodeArray($i, $first ? $baseDepth - 1 : $baseDepth, $header);
+                $i = $this->pos;
+                while ($i < $n && $depths[$i] > $baseDepth) $i++;
+            } elseif ($kind !== self::NOT_A_FIELD) {
+                # Key-value
+                if ($kind === self::QUOTED_PAIR) {
+                    $key = $this->unescapeString(substr($content, 1, $at - 2));
+                    $rest = substr($content, $at + 1);
+                } else {
+                    if (($content[$at + 1] ?? '') === ' ') {
+                        # The encoder writes one space after the colon: both sides in one call, and they seldom need a trim
+                        [$key, $rest] = explode(': ', $content, 2);
+                    } else {
+                        $key = substr($content, 0, $at);
+                        $rest = substr($content, $at + 1);
+                    }
+                    if ($key !== '' && (isset(self::BLANK[$key[0]]) || isset(self::BLANK[$key[-1]]))) $key = trim($key);
+                }
+                if ($rest !== '' && (isset(self::BLANK[$rest[0]]) || isset(self::BLANK[$rest[-1]]))) $rest = trim($rest);
+                $i++;
+
+                if ($rest !== '') {
+                    # Check for reference value
+                    $result[$key] = $rest[0] === '@' ? $this->resolveReference($rest) : $this->parsePrimitive($rest);
+                } elseif ($i < $n && $depths[$i] > $baseDepth) {
+                    # Nested object
+                    # Under the first field of a list item the encoder writes it one level below the sibling fields
+                    $result[$key] = $this->decodeObject($baseDepth + 1, $i);
+                    $i = $this->pos;
+                } else {
+                    $result[$key] = [];
+                }
+            } else {
+                $i++;
+            }
+
+            $content = null;
+            $first = false;
         }
-        if ($this->indent > 0 && $spaces % $this->indent !== 0) {
-            throw new RuntimeException("Invalid indentation: $spaces spaces (indent=$this->indent)");
-        }
-        return $this->indent > 0 ? $spaces / $this->indent : 0;
+
+        $this->pos = $i;
+        return $result;
     }
 
-    private function decodeObject(int $baseDepth, array &$parsedLines, int $startIndex): array {
+    # $baseDepth is the depth of the header line: rows and items sit one level below it
+    private function decodeArray(int $index, int $baseDepth, array $header): array {
+        [, $length, $delimiter, $fields, $inlineValues] = $header;
+        $this->pos = $index + 1;
+
+        if ($length === 0) return [];
+
+        if ($inlineValues !== null && $fields === null) {
+            return $this->parseDelimitedValues($inlineValues, $delimiter);
+        }
+
+        if ($fields !== null) {
+            return $this->decodeTabularArray($index + 1, $baseDepth + 1, $length, $fields, $delimiter);
+        }
+
+        return $this->decodeExpandedArray($index + 1, $baseDepth + 1, $length);
+    }
+
+    private function decodeTabularArray(int $i, int $rowDepth, int $expected, array $fields, string $delim): array {
+        $depths = $this->depths;
+        $contents = $this->contents;
+        $n = $this->lineCount;
+        $width = count($fields);
         $result = [];
-        $i = $startIndex;
 
-        while ($i < count($parsedLines)) {
-            $line = $parsedLines[$i];
-            if ($line['depth'] < $baseDepth) break;
-            if ($line['depth'] > $baseDepth) { $i++; continue; }
-
-            $content = $line['content'];
-
-            # Array header
-            if ($this->isArrayHeader($content)) {
-                $header = $this->parseArrayHeader($content);
-                if ($header['key'] !== null) {
-                    $result[$header['key']] = $this->decodeArrayFromHeader($i, $parsedLines);
-                    $i++;
-                    while ($i < count($parsedLines) && $parsedLines[$i]['depth'] > $baseDepth) $i++;
-                    continue;
+        while ($i < $n && count($result) < $expected) {
+            if ($depths[$i] !== $rowDepth) break;
+            $values = $this->parseDelimitedValues($contents[$i], $delim);
+            if (count($values) === $width) {
+                $result[] = array_combine($fields, $values);
+            } else {
+                $row = [];
+                foreach ($fields as $j => $field) {
+                    $row[$field] = $values[$j] ?? null;
                 }
+                $result[] = $row;
             }
+            $i++;
+        }
 
-            # Key-value
-            if ($this->isKeyValueLine($content)) {
-                list($key, $value, $nextIndex) = $this->decodeKeyValue($line, $parsedLines, $i, $baseDepth);
-                $result[$key] = $value;
-                $i = $nextIndex;
+        $this->pos = $i;
+        return $result;
+    }
+
+    private function decodeExpandedArray(int $i, int $itemDepth, int $expected): array {
+        $depths = $this->depths;
+        $contents = $this->contents;
+        $n = $this->lineCount;
+        $result = [];
+
+        while ($i < $n && count($result) < $expected) {
+            if ($depths[$i] !== $itemDepth) break;
+            $content = $contents[$i];
+
+            if ($content[0] !== '-' || ($content[1] ?? '') !== ' ') {
+                $i++;
+                continue;
+            }
+            $itemContent = substr($content, 2);
+
+            # Schema/response/security reference as list item (e.g. - @s:name)
+            if (($itemContent[0] ?? '') === '@' && (str_starts_with($itemContent, '@s:') || str_starts_with($itemContent, '@r:') || str_starts_with($itemContent, '@sec:'))) {
+                $result[] = $this->resolveReference($itemContent);
+                $i++;
                 continue;
             }
 
-            $i++;
-        }
+            $kind = $this->classify($itemContent, $at);
 
-        return $result;
-    }
-
-    private function decodeKeyValue(array $line, array &$parsedLines, int $index, int $baseDepth): array {
-        $content = $line['content'];
-        $keyData = $this->parseKey($content);
-        $key = $keyData['key'];
-        $rest = trim(substr($content, $keyData['end']));
-
-        # Check for reference value
-        if ($rest !== '' && str_starts_with($rest, '@')) {
-            $value = $this->resolveReference($rest);
-            return [$key, $value, $index + 1];
-        }
-
-        if ($rest !== '') {
-            $value = $this->parsePrimitive($rest);
-            return [$key, $value, $index + 1];
-        }
-
-        # Nested object
-        if ($index + 1 < count($parsedLines) && $parsedLines[$index + 1]['depth'] > $baseDepth) {
-            $value = $this->decodeObject($baseDepth + 1, $parsedLines, $index + 1);
-            $nextIndex = $index + 1;
-            while ($nextIndex < count($parsedLines) && $parsedLines[$nextIndex]['depth'] > $baseDepth) {
-                $nextIndex++;
-            }
-            return [$key, $value, $nextIndex];
-        }
-
-        return [$key, [], $index + 1];
-    }
-
-    private function decodeArrayFromHeader(int $index, array &$parsedLines): array {
-        $line = $parsedLines[$index];
-        $header = $this->parseArrayHeader($line['content']);
-        $baseDepth = $line['depth'];
-
-        if ($header['length'] === 0) return [];
-
-        if ($header['inlineValues'] !== null && $header['fields'] === null) {
-            return $this->parseDelimitedValues($header['inlineValues'], $header['delimiter']);
-        }
-
-        if ($header['fields'] !== null) {
-            return $this->decodeTabularArray($index, $parsedLines, $baseDepth, $header['length'], $header['fields'], $header['delimiter']);
-        }
-
-        return $this->decodeExpandedArray($index, $parsedLines, $baseDepth, $header['length']);
-    }
-
-    # $next receives the index of the first line after the rows, so callers can resume right there
-    private function decodeTabularArray(int $headerIdx, array &$parsedLines, int $baseDepth, int $expected, array $fields, string $delim, ?int &$next = null): array {
-        $result = [];
-        $i = $headerIdx + 1;
-
-        while ($i < count($parsedLines) && count($result) < $expected) {
-            if ($parsedLines[$i]['depth'] !== $baseDepth + 1) break;
-            $values = $this->parseDelimitedValues($parsedLines[$i]['content'], $delim);
-            $row = [];
-            for ($j = 0; $j < count($fields); $j++) {
-                $row[$fields[$j]] = $values[$j] ?? null;
-            }
-            $result[] = $row;
-            $i++;
-        }
-
-        $next = $i;
-        return $result;
-    }
-
-    private function decodeExpandedArray(int $headerIdx, array &$parsedLines, int $baseDepth, int $expected, ?int &$next = null): array {
-        $result = [];
-        $i = $headerIdx + 1;
-
-        while ($i < count($parsedLines) && count($result) < $expected) {
-            $line = $parsedLines[$i];
-            if ($line['depth'] !== $baseDepth + 1) break;
-
-            if (strpos($line['content'], self::LIST_ITEM_PREFIX) === 0) {
-                $itemContent = substr($line['content'], strlen(self::LIST_ITEM_PREFIX));
-
-                # Schema/response/security reference as list item (e.g. - @s:name)
-                if (str_starts_with($itemContent, '@s:') || str_starts_with($itemContent, '@r:') || str_starts_with($itemContent, '@sec:')) {
-                    $result[] = $this->resolveReference($itemContent);
+            # Nested primitive list (- [2]: 1, 2) before the key-value test: its colon is a header colon
+            if ($kind === self::BARE_HEADER) {
+                $itemHeader = $this->parseArrayHeader($itemContent, 0);
+                if ($itemHeader[4] !== null && $itemHeader[3] === null) {
+                    $result[] = $this->parseDelimitedValues($itemHeader[4], $itemHeader[2]);
                     $i++;
-                    continue;
-                }
-
-                # Nested primitive list (- [2]: 1, 2) before the key-value test: its colon is a header colon
-                if ($this->isArrayHeader($itemContent) && $this->parseArrayHeader($itemContent)['key'] === null) {
-                    $itemHeader = $this->parseArrayHeader($itemContent);
-                    if ($itemHeader['inlineValues'] !== null && $itemHeader['fields'] === null) {
-                        $result[] = $this->parseDelimitedValues($itemHeader['inlineValues'], $itemHeader['delimiter']);
-                        $i++;
-                    } elseif ($itemHeader['length'] === 0) {
-                        $result[] = [];
-                        $i++;
-                    } elseif ($itemHeader['fields'] !== null) {
-                        $result[] = $this->decodeTabularArray($i, $parsedLines, $baseDepth + 1, $itemHeader['length'], $itemHeader['fields'], $itemHeader['delimiter'], $i);
-                    } else {
-                        # A list inside the list: its own items sit one level deeper
-                        $result[] = $this->decodeExpandedArray($i, $parsedLines, $baseDepth + 1, $itemHeader['length'], $i);
-                    }
-                    continue;
-                }
-
-                if ($this->isKeyValueLine($itemContent)) {
-                    $obj = $this->decodeListItemObject($line, $parsedLines, $i, $baseDepth);
-                    $result[] = $obj;
-                    $i++;
-                    while ($i < count($parsedLines) && $parsedLines[$i]['depth'] > $baseDepth + 1) $i++;
-                    continue;
-                }
-
-                if ($this->isArrayHeader($itemContent)) {
-                    $itemHeader = $this->parseArrayHeader($itemContent);
-                    if ($itemHeader['inlineValues'] !== null) {
-                        $result[] = $this->parseDelimitedValues($itemHeader['inlineValues'], $itemHeader['delimiter']);
-                    }
                 } else {
-                    $result[] = $this->parsePrimitive($itemContent);
+                    # A list inside the list: its own items sit one level deeper
+                    $result[] = $this->decodeArray($i, $itemDepth, $itemHeader);
+                    $i = $this->pos;
                 }
+                continue;
             }
+
+            if ($kind !== self::NOT_A_FIELD) {
+                # continuation fields are 2 levels deeper than array header
+                $result[] = $this->decodeObject($itemDepth + 1, $i, $itemContent);
+                $i = $this->pos;
+                while ($i < $n && $depths[$i] > $itemDepth) $i++;
+                continue;
+            }
+
+            $result[] = $this->parsePrimitive($itemContent);
             $i++;
         }
 
-        $next = $i;
-        return $result;
-    }
-
-    private function decodeListItemObject(array $line, array &$parsedLines, int $index, int $baseDepth): array {
-        $itemContent = substr($line['content'], strlen(self::LIST_ITEM_PREFIX));
-        $result = [];
-        $contDepth = $baseDepth + 2; # continuation fields are 2 levels deeper than array header
-        $i = $index + 1;
-
-        $itemHeader = $this->isArrayHeader($itemContent) ? $this->parseArrayHeader($itemContent) : null;
-        if ($itemHeader !== null && $itemHeader['key'] !== null) {
-            # First value is an array (- k[2]: 1, 2 / - k[2]{a}: rows / - k[2]: dash items): its rows
-            # sit at $contDepth, the same depth as the sibling fields, so resume after the rows by count
-            $key = $itemHeader['key'];
-            $itemDepth = $baseDepth + 1;
-            if ($itemHeader['length'] === 0) {
-                $result[$key] = [];
-            } elseif ($itemHeader['inlineValues'] !== null && $itemHeader['fields'] === null) {
-                $result[$key] = $this->parseDelimitedValues($itemHeader['inlineValues'], $itemHeader['delimiter']);
-            } elseif ($itemHeader['fields'] !== null) {
-                $result[$key] = $this->decodeTabularArray($index, $parsedLines, $itemDepth, $itemHeader['length'], $itemHeader['fields'], $itemHeader['delimiter'], $i);
-            } else {
-                $result[$key] = $this->decodeExpandedArray($index, $parsedLines, $itemDepth, $itemHeader['length'], $i);
-            }
-        } else {
-            $keyData = $this->parseKey($itemContent);
-            $key = $keyData['key'];
-            $rest = trim(substr($itemContent, $keyData['end']));
-
-            if ($rest !== '' && str_starts_with($rest, '@')) {
-                $result[$key] = $this->resolveReference($rest);
-            } elseif ($rest !== '') {
-                $result[$key] = $this->parsePrimitive($rest);
-            } elseif ($index + 1 < count($parsedLines) && $parsedLines[$index + 1]['depth'] > $contDepth) {
-                # The encoder writes a nested object one level below the sibling fields
-                $result[$key] = $this->decodeObject($contDepth + 1, $parsedLines, $index + 1);
-            } else {
-                $result[$key] = [];
-            }
-        }
-
-        # Parse continuation fields (same indent as content after "- ")
-        while ($i < count($parsedLines)) {
-            $nextLine = $parsedLines[$i];
-            if ($nextLine['depth'] < $contDepth) break;
-            if ($nextLine['depth'] === $contDepth) {
-                if (strpos($nextLine['content'], self::LIST_ITEM_PREFIX) === 0) break;
-                # Array header in continuation (e.g. tags[2]: x, y)
-                if ($this->isArrayHeader($nextLine['content'])) {
-                    $header = $this->parseArrayHeader($nextLine['content']);
-                    if ($header['key'] !== null) {
-                        $result[$header['key']] = $this->decodeArrayFromHeader($i, $parsedLines);
-                        $i++;
-                        while ($i < count($parsedLines) && $parsedLines[$i]['depth'] > $contDepth) $i++;
-                        continue;
-                    }
-                }
-                if ($this->isKeyValueLine($nextLine['content'])) {
-                    list($k, $v, $nextIdx) = $this->decodeKeyValue($nextLine, $parsedLines, $i, $contDepth);
-                    $result[$k] = $v;
-                    $i = $nextIdx;
-                    continue;
-                }
-            }
-            $i++;
-        }
-
+        $this->pos = $i;
         return $result;
     }
 
     # --- Parsing helpers ---
 
-    private function parseArrayHeader(string $content): array {
-        $key = null;
+    # One look at the start of a line or list item for the three questions every line asks: is it an
+    # array header, does it have a key, where does the key end. $at gets the [ of a keyed header, else the colon
+    private function classify(string $content, ?int &$at): int {
         # Skip a quoted key first: its content may hold [ { : that are not structural
-        $scanFrom = $this->quotedKeyEnd($content);
-        $bracketStart = strpos($content, self::OPEN_BRACKET, $scanFrom);
+        $scanFrom = 0;
+        $quoted = $content !== '' && $content[0] === self::DOUBLE_QUOTE;
+        if ($quoted) {
+            $scanFrom = $this->findClosingQuote($content, 0) + 1;
+        }
+
+        $p = $scanFrom + strcspn($content, ':[', $scanFrom);
+        if (!isset($content[$p])) return self::NOT_A_FIELD;
+
+        if ($content[$p] === self::COLON) {
+            if (!$quoted) {
+                $at = $p;
+                return self::PAIR;
+            }
+            if ($scanFrom === 0) throw new RuntimeException("Unterminated quoted key");
+            # A quoted key must be followed by its colon or an array header (a lone "a:b" is a string, not a pair)
+            if ($p !== $scanFrom) return self::NOT_A_FIELD;
+            $at = $p;
+            return self::QUOTED_PAIR;
+        }
+
+        # [N]: pattern requires bracket BEFORE colon (e.g. tags[3]: not key: [])
+        $colon = strpos($content, self::COLON, $p);
+        if ($colon === false) return self::NOT_A_FIELD;
+        if ($p > 0) {
+            $at = $p;
+            return self::KEYED_HEADER;
+        }
+        # Refused wherever it stands, also where the line ends up read as a plain pair
+        if (strpos($content, self::CLOSE_BRACKET) === false) {
+            throw new RuntimeException("Invalid array header: missing ]");
+        }
+        $at = $colon;
+        return self::BARE_HEADER;
+    }
+
+    # Returns [key, length, delimiter, fields, inlineValues]
+    private function parseArrayHeader(string $content, int $bracketStart): array {
+        $key = null;
 
         if ($bracketStart > 0) {
             $rawKey = trim(substr($content, 0, $bracketStart));
@@ -588,7 +750,7 @@ class Decoder {
             $braceEnd = $this->findFieldsEnd($content, $braceStart);
             if ($braceEnd !== false) {
                 $fieldsContent = substr($content, $braceStart + 1, $braceEnd - $braceStart - 1);
-                $fields = $this->parseDelimitedValues($fieldsContent, $delimiter, [$this, 'parseFieldName']);
+                $fields = $this->parseDelimitedValues($fieldsContent, $delimiter, true);
                 $colonIndex = strpos($content, self::COLON, $braceEnd);
             }
         }
@@ -601,13 +763,7 @@ class Decoder {
             }
         }
 
-        return [
-            'key' => $key,
-            'length' => $length,
-            'delimiter' => $delimiter,
-            'fields' => $fields,
-            'inlineValues' => $inlineValues
-        ];
+        return [$key, $length, $delimiter, $fields, $inlineValues];
     }
 
     # A column name is always text: read as a value, one called "true" or "null" would stop being its own name
@@ -615,82 +771,112 @@ class Decoder {
         return $token !== '' && $token[0] === self::DOUBLE_QUOTE ? $this->parseStringLiteral($token) : $token;
     }
 
-    private function parseDelimitedValues(string $input, string $delimiter, ?callable $parse = null): array {
-        $parse ??= [$this, 'parsePrimitive'];
-        $values = [];
-        $buffer = '';
-        $inQuotes = false;
-        $braceDepth = 0;
-        $len = strlen($input);
+    private function parseDelimitedValues(string $input, string $delimiter, bool $fieldNames = false): array {
+        if ($input === '') return [];
 
-        for ($i = 0; $i < $len; $i++) {
-            $char = $input[$i];
+        if (strcspn($input, '"{}') === strlen($input)) {
+            # The space the encoder writes after each delimiter goes in one call, not in a trim per value
+            $tokens = explode($delimiter, $delimiter === self::TAB ? $input : str_replace($delimiter . ' ', $delimiter, $input));
+        } else {
+            $tokens = [];
+            $braceDepth = 0;
+            $len = strlen($input);
+            $stops = '"{}' . $delimiter;
+            $start = 0;
+            $i = 0;
 
-            if ($char === self::BACKSLASH && $inQuotes && $i + 1 < $len) {
-                $buffer .= $char . $input[$i + 1];
+            while (true) {
+                $i += strcspn($input, $stops, $i);
+                if ($i >= $len) break;
+                $char = $input[$i];
+
+                if ($char === self::DOUBLE_QUOTE) {
+                    $close = $this->findClosingQuote($input, $i);
+                    if ($close === -1) break;
+                    $i = $close + 1;
+                    continue;
+                }
+
+                if ($char === self::OPEN_BRACE) {
+                    $braceDepth++;
+                } elseif ($char === self::CLOSE_BRACE) {
+                    $braceDepth--;
+                } elseif ($braceDepth === 0) {
+                    $tokens[] = substr($input, $start, $i - $start);
+                    $start = $i + 1;
+                }
                 $i++;
-                continue;
             }
 
-            if ($char === self::DOUBLE_QUOTE) {
-                $inQuotes = !$inQuotes;
-                $buffer .= $char;
-                continue;
+            if ($start < $len || count($tokens) > 0) {
+                $tokens[] = substr($input, $start);
             }
-
-            if (!$inQuotes) {
-                if ($char === self::OPEN_BRACE) $braceDepth++;
-                if ($char === self::CLOSE_BRACE) $braceDepth--;
-            }
-
-            if ($char === $delimiter && !$inQuotes && $braceDepth === 0) {
-                $values[] = $parse(trim($buffer));
-                $buffer = '';
-                continue;
-            }
-
-            $buffer .= $char;
         }
 
-        if ($buffer !== '' || count($values) > 0) {
-            $values[] = $parse(trim($buffer));
+        $values = [];
+        if ($fieldNames) {
+            foreach ($tokens as $token) $values[] = $this->parseFieldName(trim($token));
+        } else {
+            foreach ($tokens as $token) $values[] = $this->parsePrimitive($token);
         }
-
         return $values;
     }
 
     private function parsePrimitive(string $token): mixed {
-        $trimmed = trim($token);
-        if ($trimmed === '') return '';
-        if ($trimmed === '[]') return [];
-        if ($trimmed === '{}') return $this->associative ? [] : new \stdClass();
+        if ($token === '') return '';
+        $start = self::VALUE_START[$token[0]] ?? 0;
+        if ($start === 1 || isset(self::BLANK[$token[-1]])) {
+            $token = trim($token);
+            if ($token === '') return '';
+            $start = self::VALUE_START[$token[0]] ?? 0;
+        }
+        if ($start === 0) return $token;
+        $trimmed = $token;
 
-        if ($trimmed[0] === self::DOUBLE_QUOTE) {
+        if ($start === 2) {
             return $this->parseStringLiteral($trimmed);
+        }
+
+        if ($start === 3) {
+            # The usual shapes are told by a cast that writes back the same text, with no call at all
+            $integer = (int)$trimmed;
+            if ((string)$integer === $trimmed) return $integer;
+            if ($integer !== PHP_INT_MAX && $integer !== PHP_INT_MIN) {
+                $num = (float)$trimmed;
+                if ($num !== 0.0 && (string)$num === $trimmed) return $num;
+            }
+
+            if (is_numeric($trimmed)) {
+                if (strcspn($trimmed, '.eE') !== strlen($trimmed)) {
+                    $num = (float)$trimmed;
+                    # Negative zero by sign, not 1/$num: PHP 8 throws DivisionByZeroError on 1/0.0
+                    return ($num === 0.0 && $trimmed[0] === '-') ? 0 : $num;
+                }
+                # intval stops at the largest integer without a word: a longer one stays the text it was
+                if (($integer === PHP_INT_MAX || $integer === PHP_INT_MIN) && ltrim($trimmed, '+') !== (string)$integer) return $trimmed;
+                return $integer;
+            }
+            return $trimmed;
         }
 
         if ($trimmed === self::TRUE_LITERAL) return true;
         if ($trimmed === self::FALSE_LITERAL) return false;
         if ($trimmed === self::NULL_LITERAL) return null;
-
-        if (is_numeric($trimmed)) {
-            if (str_contains($trimmed, '.') || str_contains($trimmed, 'e') || str_contains($trimmed, 'E')) {
-                $num = floatval($trimmed);
-                # Negative zero by sign, not 1/$num: PHP 8 throws DivisionByZeroError on 1/0.0
-                return ($num === 0.0 && $trimmed[0] === '-') ? 0 : $num;
-            }
-            # intval stops at the largest integer without a word: a longer one stays the text it was
-            $integer = intval($trimmed);
-            if (($integer === PHP_INT_MAX || $integer === PHP_INT_MIN) && ltrim($trimmed, '+') !== (string)$integer) return $trimmed;
-            return $integer;
-        }
+        if ($trimmed === '[]') return [];
+        if ($trimmed === '{}') return $this->associative ? [] : new \stdClass();
 
         return $trimmed;
     }
 
     private function parseStringLiteral(string $token): string {
-        $trimmed = trim($token);
+        $trimmed = $token !== '' && (isset(self::BLANK[$token[0]]) || isset(self::BLANK[$token[-1]])) ? trim($token) : $token;
         if ($trimmed === '' || $trimmed[0] !== self::DOUBLE_QUOTE) return $trimmed;
+
+        # A quote met before any backslash is the closing one and leaves nothing to unescape
+        $closingQuote = 1 + strcspn($trimmed, '"\\', 1);
+        if (($trimmed[$closingQuote] ?? '') === self::DOUBLE_QUOTE) {
+            return substr($trimmed, 1, $closingQuote - 1);
+        }
 
         $closingQuote = $this->findClosingQuote($trimmed, 0);
         if ($closingQuote === -1) {
@@ -704,183 +890,122 @@ class Decoder {
         $len = strlen($str);
         $i = $start + 1;
         while ($i < $len) {
-            if ($str[$i] === self::BACKSLASH && $i + 1 < $len) { $i += 2; continue; }
+            $i += strcspn($str, '"\\', $i);
+            if ($i >= $len) break;
             if ($str[$i] === self::DOUBLE_QUOTE) return $i;
-            $i++;
+            $i += 2;
         }
         return -1;
     }
 
     private function unescapeString(string $str): string {
-        $result = str_replace('\\\\', "\x00BACKSLASH\x00", $str);
-        $result = str_replace('\\"', '"', $result);
-        $result = str_replace('\\n', "\n", $result);
-        $result = str_replace('\\r', "\r", $result);
-        $result = str_replace('\\t', "\t", $result);
-        $result = str_replace('\\;', ';', $result);
-        $result = str_replace("\x00BACKSLASH\x00", '\\', $result);
-        return $result;
+        if (!str_contains($str, self::BACKSLASH)) return $str;
+        return strtr($str, ['\\\\' => '\\', '\\"' => '"', '\\n' => "\n", '\\r' => "\r", '\\t' => "\t", '\\;' => ';']);
     }
 
-    private function parseKey(string $content): array {
-        $isQuoted = $content[0] === self::DOUBLE_QUOTE;
-
-        if ($isQuoted) {
-            $closingQuote = $this->findClosingQuote($content, 0);
-            if ($closingQuote === -1) throw new RuntimeException("Unterminated quoted key");
-            $key = $this->unescapeString(substr($content, 1, $closingQuote - 1));
-            $end = $closingQuote + 1;
-            if ($end >= strlen($content) || $content[$end] !== self::COLON) {
-                throw new RuntimeException("Missing colon after key");
-            }
-            return ['key' => $key, 'end' => $end + 1];
-        }
-
-        $colonPos = strpos($content, self::COLON);
-        if ($colonPos === false) throw new RuntimeException("Missing colon after key");
-
-        return ['key' => trim(substr($content, 0, $colonPos)), 'end' => $colonPos + 1];
-    }
-
-    private function findKeyColon(string $str): int|false {
-        $inQuotes = false;
+    # First colon of the span that is not inside braces, -1 when there is none
+    private function findKeyColon(int $from, int $to): int {
+        $text = $this->text;
         $braceDepth = 0;
-        $len = strlen($str);
+        $i = $from;
 
-        for ($i = 0; $i < $len; $i++) {
-            $char = $str[$i];
-            if ($char === self::BACKSLASH && $inQuotes && $i + 1 < $len) { $i++; continue; }
-            if ($char === self::DOUBLE_QUOTE) { $inQuotes = !$inQuotes; continue; }
-            if (!$inQuotes) {
-                if ($char === self::OPEN_BRACE) $braceDepth++;
-                if ($char === self::CLOSE_BRACE) $braceDepth--;
-                if ($char === self::COLON && $braceDepth === 0) return $i;
+        while (true) {
+            # Inside braces a colon decides nothing, so it is not worth a stop
+            $i += strcspn($text, $braceDepth === 0 ? '"{}:' : '"{}', $i, $to - $i);
+            if ($i >= $to) return -1;
+            $char = $text[$i];
+            if ($char === self::DOUBLE_QUOTE) {
+                $close = $this->findClosingQuote($text, $i);
+                if ($close === -1 || $close >= $to) return -1;
+                $i = $close + 1;
+                continue;
             }
+            if ($char === self::OPEN_BRACE) {
+                # Stepped over whole, unless a stray } before it makes its inside the top level
+                $close = $braceDepth >= 0 ? $this->partner[$i] ?? $to : $to;
+                if ($close < $to) {
+                    $i = $close + 1;
+                    continue;
+                }
+                $braceDepth++;
+            } elseif ($char === self::CLOSE_BRACE) {
+                $braceDepth--;
+            } else {
+                return $i;
+            }
+            $i++;
         }
-
-        return false;
     }
 
-    # Split string at top-level delimiter (respecting quotes and braces)
-    private function splitTopLevel(string $input, string $delimiter): array {
-        $parts = [];
-        $buffer = '';
-        $inQuotes = false;
+    # Split the span at top-level commas (respecting quotes and braces): start and end offset of each part, flat
+    private function splitTopLevel(int $from, int $to): array {
+        $text = $this->text;
+        $bounds = [];
         $braceDepth = 0;
         $bracketDepth = 0;
-        $len = strlen($input);
+        $start = $from;
+        $i = $from;
 
-        for ($i = 0; $i < $len; $i++) {
-            $char = $input[$i];
-            if ($char === self::BACKSLASH && $inQuotes && $i + 1 < $len) {
-                $buffer .= $char . $input[$i + 1];
-                $i++;
+        while (true) {
+            # Inside braces or brackets a comma decides nothing, so it is not worth a stop
+            $i += strcspn($text, $braceDepth === 0 && $bracketDepth === 0 ? '"{}[],' : '"{}[]', $i, $to - $i);
+            if ($i >= $to) break;
+            $char = $text[$i];
+            if ($char === self::DOUBLE_QUOTE) {
+                $close = $this->findClosingQuote($text, $i);
+                if ($close === -1 || $close >= $to) break;
+                $i = $close + 1;
                 continue;
             }
-            if ($char === self::DOUBLE_QUOTE) { $inQuotes = !$inQuotes; }
-            if (!$inQuotes) {
-                if ($char === self::OPEN_BRACE) $braceDepth++;
-                if ($char === self::CLOSE_BRACE) $braceDepth--;
-                if ($char === self::OPEN_BRACKET) $bracketDepth++;
-                if ($char === self::CLOSE_BRACKET) $bracketDepth--;
+            if ($char === self::OPEN_BRACE) {
+                # Stepped over whole, unless a stray } before it makes its inside the top level;
+                # what it leaves open of the other kind still counts
+                $close = $braceDepth >= 0 ? $this->partner[$i] ?? $to : $to;
+                if ($close < $to) {
+                    $bracketDepth += $this->skew[$i] ?? 0;
+                    $i = $close + 1;
+                    continue;
+                }
+                $braceDepth++;
+            } elseif ($char === self::OPEN_BRACKET) {
+                $close = $bracketDepth >= 0 ? $this->partner[$i] ?? $to : $to;
+                if ($close < $to) {
+                    $braceDepth += $this->skew[$i] ?? 0;
+                    $i = $close + 1;
+                    continue;
+                }
+                $bracketDepth++;
+            } elseif ($char === self::CLOSE_BRACE) {
+                $braceDepth--;
+            } elseif ($char === self::CLOSE_BRACKET) {
+                $bracketDepth--;
+            } else {
+                $bounds[] = $start;
+                $bounds[] = $i;
+                $start = $i + 1;
             }
-            if ($char === $delimiter && !$inQuotes && $braceDepth === 0 && $bracketDepth === 0) {
-                $parts[] = $buffer;
-                $buffer = '';
-                continue;
-            }
-            $buffer .= $char;
+            $i++;
         }
 
-        if ($buffer !== '') $parts[] = $buffer;
-        return $parts;
-    }
-
-    # Find matching ] for [ at given position (respecting nesting and quotes)
-    private function findMatchingBracket(string $str, int $start): int|false {
-        $depth = 0;
-        $inQuotes = false;
-        $len = strlen($str);
-
-        for ($i = $start; $i < $len; $i++) {
-            $char = $str[$i];
-            if ($char === self::BACKSLASH && $inQuotes && $i + 1 < $len) { $i++; continue; }
-            if ($char === self::DOUBLE_QUOTE) { $inQuotes = !$inQuotes; continue; }
-            if (!$inQuotes) {
-                if ($char === self::OPEN_BRACKET) $depth++;
-                if ($char === self::CLOSE_BRACKET) {
-                    $depth--;
-                    if ($depth === 0) return $i;
-                }
-            }
+        if ($start < $to) {
+            $bounds[] = $start;
+            $bounds[] = $to;
         }
-
-        return false;
-    }
-
-    private function extractBraceContent(string $input): string {
-        $depth = 0;
-        $start = -1;
-        $len = strlen($input);
-        $inQuotes = false;
-
-        for ($i = 0; $i < $len; $i++) {
-            $char = $input[$i];
-            if ($char === self::BACKSLASH && $inQuotes && $i + 1 < $len) { $i++; continue; }
-            if ($char === self::DOUBLE_QUOTE) { $inQuotes = !$inQuotes; continue; }
-            if (!$inQuotes) {
-                if ($char === self::OPEN_BRACE) {
-                    if ($depth === 0) $start = $i;
-                    $depth++;
-                }
-                if ($char === self::CLOSE_BRACE) {
-                    $depth--;
-                    if ($depth === 0) {
-                        return substr($input, $start + 1, $i - $start - 1);
-                    }
-                }
-            }
-        }
-
-        return '';
-    }
-
-    # Offset right after a leading quoted key, 0 when the line has no quoted key
-    private function quotedKeyEnd(string $content): int {
-        if ($content === '' || $content[0] !== self::DOUBLE_QUOTE) return 0;
-        $close = $this->findClosingQuote($content, 0);
-        return $close === -1 ? 0 : $close + 1;
+        return $bounds;
     }
 
     # Closing } of a tabular field list, ignoring braces inside quoted field names
     private function findFieldsEnd(string $str, int $start): int|false {
         $len = strlen($str);
-        for ($i = $start + 1; $i < $len; $i++) {
-            $char = $str[$i];
-            if ($char === self::DOUBLE_QUOTE) {
-                $close = $this->findClosingQuote($str, $i);
-                if ($close === -1) return false;
-                $i = $close;
-                continue;
-            }
-            if ($char === self::CLOSE_BRACE) return $i;
+        $i = $start + 1;
+        while (true) {
+            $i += strcspn($str, '"}', $i);
+            if ($i >= $len) return false;
+            if ($str[$i] === self::CLOSE_BRACE) return $i;
+            $close = $this->findClosingQuote($str, $i);
+            if ($close === -1) return false;
+            $i = $close + 1;
         }
-        return false;
-    }
-
-    private function isArrayHeader(string $content): bool {
-        $scanFrom = $this->quotedKeyEnd($content);
-        $bracketPos = strpos($content, self::OPEN_BRACKET, $scanFrom);
-        $colonPos = strpos($content, self::COLON, $scanFrom);
-        # [N]: pattern requires bracket BEFORE colon (e.g. tags[3]: not key: [])
-        return $bracketPos !== false && $colonPos !== false && $bracketPos < $colonPos;
-    }
-
-    private function isKeyValueLine(string $content): bool {
-        $scanFrom = $this->quotedKeyEnd($content);
-        # A quoted key must be followed by its colon or an array header (a lone "a:b" is a string, not a pair)
-        if ($scanFrom > 0) return ($content[$scanFrom] ?? '') === self::COLON || $this->isArrayHeader($content);
-        return str_contains($content, self::COLON);
     }
 
     # Set value at dot-notation path in array
