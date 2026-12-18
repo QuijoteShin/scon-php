@@ -119,5 +119,13 @@ $decoded('a header longer than an integer', ['l' => [1]], "l[9999999999999999999
 # Text that costs time or memory by its shape alone
 $decoded('250000 empty objects 120 levels down', ['d' => 1], 's:x ' . str_repeat('{a:', 120) . str_repeat('{},', 250000) . str_repeat('}', 120) . "\nd: 1");
 
+# Expanding is bounded too: this once asked for gigabytes of indentation
+$checks++;
+$expanded = \Scon\Minifier::expand(str_repeat('a:;', 40000) . 'v: 1');
+if (strlen($expanded) > 16 * 1024 * 1024) { $failed++; echo "FAIL expand grew to " . strlen($expanded) . " bytes\n"; }
+$checks++;
+$small = "a:\n b:\n  c: 1\nd[2]: 1, 2";
+if (\Scon\Minifier::expand(\Scon\Minifier::minify($small)) !== $small) { $failed++; echo "FAIL expand of a small document changed\n"; }
+
 echo $failed ? "$failed of $checks checks failed\n" : "OK $checks checks\n";
 exit($failed ? 1 : 0);

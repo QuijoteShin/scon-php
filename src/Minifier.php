@@ -68,10 +68,14 @@ class Minifier {
     }
 
     # Expand minified SCON to indented format
+    const MAX_INDENT_DEPTH = 129;
+
     public static function expand(string $minified, int $indent = 1): string {
         $lines = self::expandLines($minified, $levels);
         foreach ($lines as $n => $line) {
-            $lines[$n] = str_repeat(' ', $indent * $levels[$n]) . $line;
+            # No decoder reads past 128 levels, so indentation stops one past it: written in full,
+            # 120 KB of `a:;` repeated becomes gigabytes of spaces
+            $lines[$n] = str_repeat(' ', $indent * min($levels[$n], self::MAX_INDENT_DEPTH)) . $line;
         }
         return implode("\n", $lines);
     }
