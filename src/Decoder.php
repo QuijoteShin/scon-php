@@ -5,7 +5,7 @@ namespace Scon;
 use RuntimeException;
 # Imported by name: an unqualified call inside a namespace is looked up on every call and never
 # compiled to the engine's own instructions (strlen, count, is_array...)
-use function array_combine, count, explode, intval, is_array, is_numeric, ltrim, preg_match, str_contains,
+use function array_combine, count, explode, intval, is_array, is_numeric, ltrim, max, preg_match, str_contains,
     str_replace, str_starts_with, strcspn, strlen, strpos, strspn, strtr, substr, substr_compare, substr_count, trim;
 
 class Decoder {
@@ -52,6 +52,8 @@ class Decoder {
     private bool $indentAutoDetect;
     private bool $strict;
     private bool $associative; # true=arrays (default, like json_decode(...,true)), false=stdClass for objects
+    private int $maxDepth;
+    private ?int $maxNodes;
     private SchemaRegistry $registry;
     private array $directives;
 
@@ -61,6 +63,7 @@ class Decoder {
     private int $lineCount = 0;
     # Index of the first line a decode* method left unread, so no caller walks its lines again
     private int $pos = 0;
+    private int $nodes = 0;
     # The inline text being read, with the offset of the closer of each of its { and [, and for the few
     # openers whose span leaves the other kind unbalanced, by how much
     private string $text = '';
@@ -75,6 +78,9 @@ class Decoder {
         $this->indent = $options['indent'] ?? 1;
         $this->strict = $options['strict'] ?? true;
         $this->associative = $options['associative'] ?? true;
+        # The input may be an HTTP body nobody verified. 128 is serde_json's recursion limit
+        $this->maxDepth = $options['maxDepth'] ?? 128;
+        $this->maxNodes = $options['maxNodes'] ?? null;
         $this->registry = new SchemaRegistry();
         $this->directives = [];
     }
@@ -89,6 +95,10 @@ class Decoder {
 
     # Decode SCON string to PHP array (or mixed when associative=false)
     public function decode(string $sconString): array|object {
+        # Charged only where the format amplifies its input (resolved references, padded tabular rows):
+        # everything else yields at most a few values per input byte
+        $this->nodes = $this->maxNodes ?? max(1048576, 16 * strlen($sconString));
+        $this->registry->limit($this->nodes, $this->maxDepth);
         $this->resolved = [];
 
         # Expand if minified
@@ -120,6 +130,7 @@ class Decoder {
         }
 
         $indent = $this->indent;
+        $maxDepth = $this->maxDepth;
         $depths = [];
         $contents = [];
 
@@ -161,7 +172,7 @@ class Decoder {
                         $def = $this->parseResponseGroup($defStr);
                     } else {
                         # Schema definition (s:name ...) or security group definition (sec:name ...)
-                        $def = $this->parseInlineText($defStr);
+                        $def = $this->parseInlineText($defStr, 1);
                         if (!is_array($def)) $def = [];
                     }
                     $this->registry->register($m[1], $m[2], $def);
@@ -185,6 +196,9 @@ class Decoder {
                     throw new RuntimeException("Invalid indentation: $spaces spaces (indent=$indent)");
                 }
                 $depth = $indent > 0 ? $spaces / $indent : 0;
+            }
+            if ($depth > $maxDepth) {
+                throw new RuntimeException("Maximum nesting depth exceeded ($maxDepth)");
             }
             $depths[] = $depth;
             $contents[] = $line;
@@ -276,9 +290,10 @@ class Decoder {
                         $at = $to - strlen($m[4]);
                         $at += strspn($input, self::BLANKS, $at, $to - $at);
                         if ($at < $to && $input[$at] === self::OPEN_BRACE) {
+                            # The overrides sit two objects down: the group, then the entry of this code
                             $entry['overrides'] = str_contains($m[3], self::DOUBLE_QUOTE)
-                                ? $this->parseDetached($at, $to)
-                                : $this->parseInlineValue($at, $to);
+                                ? $this->parseDetached($at, $to, 3)
+                                : $this->parseInlineValue($at, $to, 3);
                         }
                     }
                     $result[$code] = $entry;
@@ -292,10 +307,11 @@ class Decoder {
     }
 
     # Parse inline value: {key:val, key2:val2} or [a, b, c] or primitive
-    private function parseInlineText(string $input): mixed {
+    # $depth is the nesting the value would have as an object or a list
+    private function parseInlineText(string $input, int $depth): mixed {
         $saved = $this->openInline($input);
         try {
-            return $this->parseInlineValue(0, strlen($input));
+            return $this->parseInlineValue(0, strlen($input), $depth);
         } finally {
             [$this->text, $this->partner, $this->skew] = $saved;
         }
@@ -362,12 +378,13 @@ class Decoder {
     }
 
     # A quote before this span was plain text to the reader that got here and an opening quote when the
-    # closers were matched, so the span is read as a text of its own
-    private function parseDetached(int $from, int $to): mixed {
-        return $this->parseInlineText(substr($this->text, $from, $to - $from));
+    # closers were matched, so the span is read as a text of its own. Charged, since it reads input twice
+    private function parseDetached(int $from, int $to, int $depth): mixed {
+        $this->charge(32 * ($to - $from));
+        return $this->parseInlineText(substr($this->text, $from, $to - $from), $depth);
     }
 
-    private function parseInlineValue(int $from, int $to): mixed {
+    private function parseInlineValue(int $from, int $to, int $depth): mixed {
         $text = $this->text;
         $from += strspn($text, self::BLANKS, $from, $to - $from);
         while ($to > $from && isset(self::BLANK[$text[$to - 1]])) $to--;
@@ -376,18 +393,20 @@ class Decoder {
 
         # Object
         if ($char === self::OPEN_BRACE) {
+            $this->checkDepth($depth);
             $close = $this->partner[$from] ?? $to;
-            return $close < $to ? $this->parseInlineObject($from + 1, $close) : [];
+            return $close < $to ? $this->parseInlineObject($from + 1, $close, $depth) : [];
         }
 
         # Array
         if ($char === self::OPEN_BRACKET) {
             $close = $this->partner[$from] ?? $to;
             if ($close < $to) {
+                $this->checkDepth($depth);
                 $bounds = $this->splitTopLevel($from + 1, $close);
                 $items = [];
                 for ($k = 0, $count = count($bounds); $k < $count; $k += 2) {
-                    $items[] = $this->parseInlineValue($bounds[$k], $bounds[$k + 1]);
+                    $items[] = $this->parseInlineValue($bounds[$k], $bounds[$k + 1], $depth + 1);
                 }
                 return $items;
             }
@@ -395,14 +414,15 @@ class Decoder {
 
         # Reference
         if ($char === '@' && $this->referenceType($from, $to) !== null) {
-            return $this->resolveReferenceAt($from, $to);
+            $value = $this->resolveReferenceAt($from, $to, $depth);
+            return is_array($value) ? $this->admit([$value, count($value, COUNT_RECURSIVE), self::depthOf($value)], $depth) : $value;
         }
 
         return $this->parsePrimitive(substr($text, $from, $to - $from));
     }
 
     # Parse inline object: key:val, key2:val2
-    private function parseInlineObject(int $from, int $to): array {
+    private function parseInlineObject(int $from, int $to, int $depth): array {
         $text = $this->text;
         $result = [];
         $bounds = $this->splitTopLevel($from, $to);
@@ -422,29 +442,55 @@ class Decoder {
 
             # Dot-notation key: expand to nested structure
             if (str_contains($key, '.')) {
-                $this->setDotPath($result, $key, $this->parseInlineValue($colonPos + 1, $end));
+                # Every dot is one more object: a key made of dots alone would nest without end
+                $steps = substr_count($key, '.');
+                $this->checkDepth($depth + $steps);
+                $this->setDotPath($result, $key, $this->parseInlineValue($colonPos + 1, $end, $depth + $steps + 1));
             } else {
-                $result[$key] = $this->parseInlineValue($colonPos + 1, $end);
+                $result[$key] = $this->parseInlineValue($colonPos + 1, $end, $depth + 1);
             }
         }
 
         return $result;
     }
 
+    private function checkDepth(int $depth): void {
+        if ($depth > $this->maxDepth) {
+            throw new RuntimeException("Maximum nesting depth exceeded ($this->maxDepth)");
+        }
+    }
+
+    private function charge(int $nodes): void {
+        if (($this->nodes -= $nodes) < 0) {
+            throw new RuntimeException('Document expands beyond the node limit');
+        }
+    }
+
     # Resolve @type:name reference, optionally with overrides
-    private function resolveReference(string $refStr): mixed {
-        $value = $this->resolved[$refStr] ?? null;
-        if ($value === null) {
+    # $depth is the nesting the resolved value takes, as in parseInlineValue
+    private function resolveReference(string $refStr, int $depth): mixed {
+        $hit = $this->resolved[$refStr] ?? null;
+        if ($hit === null) {
             $saved = $this->openInline($refStr);
             try {
-                $value = $this->resolveReferenceAt(0, strlen($refStr));
+                $value = $this->resolveReferenceAt(0, strlen($refStr), $depth);
             } finally {
                 [$this->text, $this->partner, $this->skew] = $saved;
             }
-            if (is_array($value)) $this->resolved[$refStr] = $value;
+            if (!is_array($value)) return $value;
+            $hit = [$value, count($value, COUNT_RECURSIVE), self::depthOf($value)];
+            $this->resolved[$refStr] = $hit;
         }
 
-        return $value;
+        return $this->admit($hit, $depth);
+    }
+
+    # $hit is a resolved value, the number of values in it and its depth
+    private function admit(array $hit, int $depth): array {
+        # This is where a short document becomes a huge one: a chain of schemas that each use the previous twice
+        $this->charge($hit[1]);
+        $this->checkDepth($depth + $hit[2] - 1);
+        return $hit[0];
     }
 
     # s, r or sec when the span starts with @s: @r: or @sec:
@@ -459,7 +505,7 @@ class Decoder {
         return $from + strlen($prefix) <= $to && substr_compare($text, $prefix, $from, strlen($prefix)) === 0 ? $type : null;
     }
 
-    private function resolveReferenceAt(int $from, int $to): mixed {
+    private function resolveReferenceAt(int $from, int $to, int $depth): mixed {
         $text = $this->text;
 
         # Parse: @type:name {overrides} or @s:a | @s:b (polymorphic)
@@ -489,12 +535,23 @@ class Decoder {
 
         if ($rest < $to && $text[$rest] === self::OPEN_BRACE) {
             $overrides = str_contains($name, self::DOUBLE_QUOTE)
-                ? $this->parseDetached($rest, $to)
-                : $this->parseInlineValue($rest, $to);
+                ? $this->parseDetached($rest, $to, $depth)
+                : $this->parseInlineValue($rest, $to, $depth);
             return $this->registry->resolveWithOverride($type, $name, is_array($overrides) ? $overrides : []);
         }
 
         return $this->registry->resolve($type, $name);
+    }
+
+    private static function depthOf(array $value): int {
+        $deepest = 0;
+        foreach ($value as $child) {
+            if (is_array($child)) {
+                $d = self::depthOf($child);
+                if ($d > $deepest) $deepest = $d;
+            }
+        }
+        return $deepest + 1;
     }
 
     # Check if string is minified (contains ; but no newlines in non-quoted areas)
@@ -554,7 +611,7 @@ class Decoder {
 
                 if ($rest !== '') {
                     # Check for reference value
-                    $result[$key] = $rest[0] === '@' ? $this->resolveReference($rest) : $this->parsePrimitive($rest);
+                    $result[$key] = $rest[0] === '@' ? $this->resolveReference($rest, $baseDepth + 1) : $this->parsePrimitive($rest);
                 } elseif ($i < $n && $depths[$i] > $baseDepth) {
                     # Nested object
                     # Under the first field of a list item the encoder writes it one level below the sibling fields
@@ -602,6 +659,8 @@ class Decoder {
 
         while ($i < $n && count($result) < $expected) {
             if ($depths[$i] !== $rowDepth) break;
+            # A short row is padded with nulls: many fields times many two-byte rows grows with the square of the input
+            $this->charge($width);
             $values = $this->parseDelimitedValues($contents[$i], $delim);
             if (count($values) === $width) {
                 $result[] = array_combine($fields, $values);
@@ -637,7 +696,7 @@ class Decoder {
 
             # Schema/response/security reference as list item (e.g. - @s:name)
             if (($itemContent[0] ?? '') === '@' && (str_starts_with($itemContent, '@s:') || str_starts_with($itemContent, '@r:') || str_starts_with($itemContent, '@sec:'))) {
-                $result[] = $this->resolveReference($itemContent);
+                $result[] = $this->resolveReference($itemContent, $itemDepth + 1);
                 $i++;
                 continue;
             }

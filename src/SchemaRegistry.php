@@ -10,9 +10,28 @@ class SchemaRegistry {
     private array $responses = [];
     private array $security = [];
     private array $resolving = []; # cycle detection
+    # Limits for definitions nobody verified: a definition may hold @ref markers that only expand here
+    private int $nodesLeft = PHP_INT_MAX;
+    private int $maxDepth = PHP_INT_MAX;
+    private int $depth = 0;
+    private int $peak = 0;
+    # Resolved definitions as [value, values in it, levels in it]: a definition that names another through
+    # markers would otherwise be built again, and take memory again, at every mention
+    private array $memo = [];
+    private int $cuts = 0; # cycles cut so far: a value with a cut in it depends on where it was asked from
+
+    # Bound what the resolutions that follow may visit and how deep they may nest
+    public function limit(int $nodes, int $depth): void {
+        $this->nodesLeft = $nodes;
+        $this->maxDepth = $depth;
+        $this->depth = 0;
+        $this->peak = 0;
+    }
 
     # Register a definition
     public function register(string $type, string $name, array $definition): void {
+        # A name seen for the first time cannot be part of anything resolved before it
+        if ($this->memo && $this->has($type, $name)) $this->memo = [];
         match ($type) {
             's' => $this->schemas[$name] = $definition,
             'r' => $this->responses[$name] = $definition,
@@ -37,12 +56,37 @@ class SchemaRegistry {
         $refKey = "$type:$name";
         if (isset($this->resolving[$refKey])) {
             # Circular reference - return marker for lazy resolution
+            $this->cuts++;
             return ['$ref' => "#/definitions/$name"];
         }
+
+        $known = $this->memo[$refKey] ?? null;
+        if ($known !== null) {
+            # Charged as if it were built again: what it stands for is as large as the first time
+            if (($this->nodesLeft -= $known[1]) < 0) {
+                throw new RuntimeException('Document expands beyond the node limit');
+            }
+            $reach = $this->depth + $known[2];
+            if ($reach > $this->maxDepth) {
+                throw new RuntimeException("Maximum nesting depth exceeded ($this->maxDepth)");
+            }
+            if ($reach > $this->peak) $this->peak = $reach;
+            return $known[0];
+        }
+
+        $cuts = $this->cuts;
+        $nodes = $this->nodesLeft;
+        $outerPeak = $this->peak;
+        $this->peak = $this->depth;
 
         $this->resolving[$refKey] = true;
         $resolved = $this->deepResolveRefs($store[$name]);
         unset($this->resolving[$refKey]);
+
+        if ($this->cuts === $cuts) {
+            $this->memo[$refKey] = [$resolved, $nodes - $this->nodesLeft, $this->peak - $this->depth];
+        }
+        if ($outerPeak > $this->peak) $this->peak = $outerPeak;
 
         return $resolved;
     }
@@ -123,30 +167,38 @@ class SchemaRegistry {
         $this->responses = [];
         $this->security = [];
         $this->resolving = [];
+        $this->memo = [];
     }
 
     # Deep-resolve any @ref markers within a definition
     private function deepResolveRefs(array $data): array {
-        $result = [];
+        if (++$this->depth > $this->maxDepth) {
+            throw new RuntimeException("Maximum nesting depth exceeded ($this->maxDepth)");
+        }
+        if ($this->depth > $this->peak) $this->peak = $this->depth;
+        if (($this->nodesLeft -= count($data)) < 0) {
+            throw new RuntimeException('Document expands beyond the node limit');
+        }
         foreach ($data as $key => $val) {
             if (is_array($val)) {
                 if (isset($val['@ref'])) {
                     $ref = $val['@ref'];
                     if (isset($val['@overrides'])) {
-                        $result[$key] = $this->resolveWithOverride($ref['type'], $ref['name'], $val['@overrides']);
+                        $resolved = $this->resolveWithOverride($ref['type'], $ref['name'], $val['@overrides']);
                     } else {
-                        $result[$key] = $this->resolve($ref['type'], $ref['name']);
+                        $resolved = $this->resolve($ref['type'], $ref['name']);
                     }
                 } elseif (isset($val['@polymorphic'])) {
-                    $result[$key] = $this->resolvePolymorphic($val['@polymorphic']);
+                    $resolved = $this->resolvePolymorphic($val['@polymorphic']);
                 } else {
-                    $result[$key] = $this->deepResolveRefs($val);
+                    $resolved = $this->deepResolveRefs($val);
                 }
-            } else {
-                $result[$key] = $val;
+                # Written only when it changed: an untouched definition stays one shared array however often it is referenced
+                if ($resolved !== $val) $data[$key] = $resolved;
             }
         }
-        return $result;
+        $this->depth--;
+        return $data;
     }
 
     # Set a value using dot-notation path (a.b.c = val)
