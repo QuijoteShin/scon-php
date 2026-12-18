@@ -29,9 +29,48 @@ class Scon {
         return \extension_loaded('scon') || \extension_loaded('scon-php-ext');
     }
 
+    # The decode limits reached the extension in 1.2.0; an older build takes the text alone
+    private static function nativeTakesLimits(): bool {
+        $version = \phpversion('scon-php-ext') ?: \phpversion('scon');
+        return $version !== false && \version_compare($version, '1.2.0', '>=');
+    }
+
+    # The extension writes the default layout only. An option that asks for anything else
+    # (dedup, header, directives, schemas, another delimiter) is the PHP encoder's to honour:
+    # taking the native path there would drop the option without a word.
+    private static function nativeEncodes(array $options): bool {
+        foreach ($options as $name => $value) {
+            $native = match ($name) {
+                'indent' => \is_int($value) && $value >= 1,
+                'delimiter' => $value === ',',
+                'mode' => $value === 'warn',
+                'enforce' => $value === null,
+                'autoExtract', 'header' => !$value,
+                'schemas', 'responses', 'security' => empty($value),
+                default => false,
+            };
+            if (!$native) return false;
+        }
+        return true;
+    }
+
+    # 'strict' is accepted and changes nothing in either decoder, so it does not decide the path
+    private static function nativeDecodes(array $options): bool {
+        foreach ($options as $name => $value) {
+            $native = match ($name) {
+                'strict' => true,
+                'associative' => $value === true,
+                'maxDepth', 'maxNodes' => \is_int($value) && self::nativeTakesLimits(),
+                default => false,
+            };
+            if (!$native) return false;
+        }
+        return true;
+    }
+
     # Encode PHP data to SCON string
     public static function encode(mixed $data, array $options = []): string {
-        if (self::hasNative() && empty($options['schemas']) && empty($options['responses']) && empty($options['security'])) {
+        if (self::hasNative() && self::nativeEncodes($options)) {
             $indent = $options['indent'] ?? 1;
             return $indent > 1 ? \scon_encode_indent($data, $indent) : \scon_encode($data);
         }
@@ -44,8 +83,10 @@ class Scon {
 
     # Decode SCON string — uses native tape decoder when available
     public static function decode(string $sconString, array $options = []): array|object {
-        if (self::hasNative() && empty($options)) {
-            return \scon_decode($sconString);
+        if (self::hasNative() && self::nativeDecodes($options)) {
+            return isset($options['maxDepth']) || isset($options['maxNodes'])
+                ? \scon_decode($sconString, $options['maxDepth'] ?? null, $options['maxNodes'] ?? null)
+                : \scon_decode($sconString);
         }
         $decoder = new Decoder($options);
         return $decoder->decode($sconString);
