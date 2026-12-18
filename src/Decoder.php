@@ -660,7 +660,10 @@ class Decoder {
         while ($i < $n && count($result) < $expected) {
             if ($depths[$i] !== $rowDepth) break;
             # A short row is padded with nulls: many fields times many two-byte rows grows with the square of the input
-            $this->charge($width);
+            # A field the row is too short to hold costs 16 nodes (a cell takes at least its delimiter): the encoder
+            # never writes a short row, so padding in bulk is a document asking for far more memory than it sent
+            $padded = $width - strlen($contents[$i]) - 1;
+            $this->charge($padded > 0 ? $width + 15 * $padded : $width);
             $values = $this->parseDelimitedValues($contents[$i], $delim);
             if (count($values) === $width) {
                 $result[] = array_combine($fields, $values);
