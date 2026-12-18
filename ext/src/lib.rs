@@ -15,8 +15,8 @@ use ext_php_rs::ffi::zend_hash_str_update;
 use ext_php_rs::prelude::*;
 use ext_php_rs::types::{ZendHashTable, Zval};
 use scon::tape::{unescape, Node, TapeDecoder};
-use scon::value::SconMap;
-use scon::Value;
+use scon::{Doc, Encoder};
+use std::borrow::Cow;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 // A Rust panic that reaches PHP aborts the whole process (an FPM worker, with every request it holds).
@@ -98,81 +98,89 @@ fn tape_node_to_zval(nodes: &[Node], pos: &mut usize) -> Zval {
 }
 
 // ============================================================================
-// PHP Zval -> core Value -> core encoder
+// PHP Zval -> core Doc -> core encoder
 // ============================================================================
 // Design rationale: quoting and list layout live only in the core crate, so a fix there reaches this extension without being copied here.
 
 // Bounds recursion on self-referencing arrays, which would otherwise end the PHP process
 const MAX_DEPTH: usize = 512;
 
-fn zval_to_value(z: &Zval, depth: usize) -> Result<Value, String> {
+// The Doc borrows every string from the PHP value it describes: nothing is copied before writing
+fn zval_to_doc<'a>(z: &'a Zval, depth: usize) -> Result<Doc<'a>, String> {
     if depth > MAX_DEPTH {
         return Err("nesting is too deep".into());
     }
     if z.is_null() {
-        Ok(Value::Null)
+        Ok(Doc::Null)
     } else if z.is_bool() {
-        Ok(Value::Bool(z.bool().unwrap_or_default()))
+        Ok(Doc::Bool(z.bool().unwrap_or_default()))
     } else if z.is_long() {
-        Ok(Value::Integer(z.long().unwrap_or_default()))
+        Ok(Doc::Integer(z.long().unwrap_or_default()))
     } else if z.is_double() {
         let n = z.double().unwrap_or_default();
-        Ok(if n.is_finite() { Value::Float(n) } else { Value::Null })
+        Ok(if n.is_finite() { Doc::Float(n) } else { Doc::Null })
     } else if z.is_string() {
         // A string that is not UTF-8 cannot be written; it is refused instead of becoming null
-        z.str().map(|s| Value::String(s.into())).ok_or_else(|| "a string is not valid UTF-8".to_string())
+        z.str().map(|s| Doc::String(Cow::Borrowed(s))).ok_or_else(|| "a string is not valid UTF-8".to_string())
     } else if let Some(ht) = z.array() {
-        table_to_value(ht, depth, false)
+        table_to_doc(ht, depth, false)
     } else if let Some(obj) = z.object().filter(|o| o.get_class_name().is_ok_and(|n| n == "stdClass")) {
         // stdClass is how PHP says "object", also when it is empty
-        table_to_value(obj.get_properties().map_err(|_| "the object cannot be read".to_string())?, depth, true)
+        table_to_doc(obj.get_properties().map_err(|_| "the object cannot be read".to_string())?, depth, true)
     } else {
         Err("only null, bool, int, float, string, array and stdClass can be encoded".into())
     }
 }
 
 // A PHP array is a list when its keys are 0, 1, 2, ... in order; an empty one is written as a list.
-// One walk decides it: items collect as a list until a key breaks the sequence, then move into a map.
-fn table_to_value(ht: &ZendHashTable, depth: usize, always_object: bool) -> Result<Value, String> {
+// One walk decides it: items collect as a list until a key breaks the sequence, then become entries.
+fn table_to_doc<'a>(ht: &'a ZendHashTable, depth: usize, always_object: bool) -> Result<Doc<'a>, String> {
     let len = ht.len();
-    let mut list: Vec<Value> = Vec::with_capacity(if always_object { 0 } else { len });
-    let mut map: Option<SconMap<_, Value>> = always_object.then(|| SconMap::with_capacity_and_hasher(len, Default::default()));
+    let mut list: Vec<Doc<'a>> = Vec::with_capacity(if always_object { 0 } else { len });
+    let mut entries: Option<Vec<(Cow<'a, str>, Doc<'a>)>> = always_object.then(|| Vec::with_capacity(len));
     let mut index_text = itoa::Buffer::new();
 
     // next_zval hands the key as the engine holds it: no String is built per key
-    let mut entries = ht.iter();
-    while let Some((key, item)) = entries.next_zval() {
-        let value = zval_to_value(item, depth + 1)?;
-        if map.is_none() {
+    let mut walk = ht.iter();
+    while let Some((key, item)) = walk.next_zval() {
+        let value = zval_to_doc(item, depth + 1)?;
+        if entries.is_none() {
             if key.long() == Some(list.len() as i64) {
                 list.push(value);
                 continue;
             }
-            let mut moved = SconMap::with_capacity_and_hasher(len, Default::default());
-            for (index, earlier) in list.drain(..).enumerate() {
-                moved.insert(index_text.format(index).into(), earlier);
-            }
-            map = Some(moved);
+            entries = Some(
+                list.drain(..)
+                    .enumerate()
+                    .map(|(index, earlier)| (Cow::Owned(index_text.format(index).to_owned()), earlier))
+                    .collect(),
+            );
+            entries.as_mut().unwrap().reserve(len);
         }
         let name = match key.long() {
-            Some(index) => index_text.format(index).into(),
-            None => key.str().ok_or_else(|| "a key is not valid UTF-8".to_string())?.into(),
+            Some(index) => Cow::Owned(index_text.format(index).to_owned()),
+            None => {
+                let text = key.str().ok_or_else(|| "a key is not valid UTF-8".to_string())?;
+                // SAFETY: `key` is a second handle on the string the table itself holds, so the bytes
+                // stay where they are for as long as the table is borrowed, which is 'a.
+                Cow::Borrowed(unsafe { std::mem::transmute::<&str, &'a str>(text) })
+            }
         };
-        if let Some(map) = map.as_mut() {
-            map.insert(name, value);
+        if let Some(entries) = entries.as_mut() {
+            entries.push((name, value));
         }
     }
 
-    Ok(match map {
-        Some(map) => Value::Object(map),
-        None => Value::Array(list),
+    Ok(match entries {
+        Some(entries) => Doc::Object(entries),
+        None => Doc::Array(list),
     })
 }
 
 fn encode_zval(data: &Zval, indent: usize) -> PhpResult<String> {
     guarded("encode", || {
-        zval_to_value(data, 0)
-            .map(|value| scon::encode_with_indent(&value, indent))
+        zval_to_doc(data, 0)
+            .map(|doc| Encoder::new().with_indent(indent).encode_node(&doc))
             .map_err(|e| PhpException::default(format!("SCON encode error: {}", e)))
     })
 }
