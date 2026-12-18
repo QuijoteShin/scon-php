@@ -2,6 +2,11 @@
 # src/Minifier.php
 namespace Scon;
 
+# Imported by name: an unqualified call inside a namespace is looked up on every call and never
+# compiled to the engine's own instructions (strlen, count, is_array...)
+use function explode, implode, max, preg_match, preg_replace, str_contains, str_repeat, str_starts_with, strcspn,
+    strlen, strpos, strspn, substr, trim;
+
 class Minifier {
 
     # Minify SCON to single line
@@ -34,7 +39,7 @@ class Minifier {
                 continue;
             }
 
-            $depth = self::calculateDepth($line, $indent);
+            $depth = $indent > 0 ? (int)(strspn($line, ' ') / $indent) : 0;
 
             if (!$isFirst) {
                 $diff = $prevDepth - $depth;
@@ -51,11 +56,8 @@ class Minifier {
             $prevDepth = $depth;
 
             # Scope openers: increase expected depth for children
-            if (preg_match('/:$/', $trimmed)) {
-                $prevDepth = $depth + 1;
-            }
             # List item (- key: val) children are indented 1 level deeper
-            if (str_starts_with($trimmed, '- ')) {
+            if ($trimmed[-1] === ':' || ($trimmed[0] === '-' && ($trimmed[1] ?? '') === ' ')) {
                 $prevDepth = $depth + 1;
             }
 
@@ -67,85 +69,86 @@ class Minifier {
 
     # Expand minified SCON to indented format
     public static function expand(string $minified, int $indent = 1): string {
-        $lines = [];
-        $depth = 0;
-        $buffer = '';
-        $inQuotes = false;
-        $len = strlen($minified);
-
-        for ($i = 0; $i < $len; $i++) {
-            $char = $minified[$i];
-
-            # Handle escape in quotes
-            if ($char === '\\' && $inQuotes && $i + 1 < $len) {
-                $buffer .= $char . $minified[$i + 1];
-                $i++;
-                continue;
-            }
-
-            if ($char === '"') {
-                $inQuotes = !$inQuotes;
-                $buffer .= $char;
-                continue;
-            }
-
-            if ($char === ';' && !$inQuotes) {
-                # Count consecutive semicolons
-                $semiCount = 1;
-                while ($i + 1 < $len && $minified[$i + 1] === ';') {
-                    $semiCount++;
-                    $i++;
-                }
-
-                # Emit current buffer
-                $trimmed = trim($buffer);
-                if ($trimmed !== '') {
-                    $lines[] = str_repeat(' ', $indent * $depth) . $trimmed;
-
-                    # Scope openers: increase depth for children
-                    # Quoted spans are blanked first: a colon inside a quoted key must not look like "key: value"
-                    $bare = preg_replace('/"(?:[^"\\\\]|\\\\.)*"/', '""', $trimmed);
-                    $isListItem = str_starts_with($trimmed, '- ');
-                    # Array header as first field of a list item (- k[2]{a}:): its rows sit one level down, not two
-                    $isListHeader = $isListItem && preg_match('/\\]( ?\\{[^}]*\\})?:$/', $bare);
-                    if (preg_match('/:$/', $bare) && !preg_match('/:\s*\S/', $bare) && !$isListHeader) {
-                        $depth++;
-                    }
-                    # List item children are indented 1 level deeper
-                    if ($isListItem) {
-                        $depth++;
-                    }
-                }
-
-                $buffer = '';
-
-                # Apply dedent: N semicolons = dedent (N-1) levels
-                if ($semiCount >= 2) {
-                    $depth = max(0, $depth - ($semiCount - 1));
-                }
-
-                continue;
-            }
-
-            $buffer .= $char;
+        $lines = self::expandLines($minified, $levels);
+        foreach ($lines as $n => $line) {
+            $lines[$n] = str_repeat(' ', $indent * $levels[$n]) . $line;
         }
-
-        # Last buffer
-        $trimmed = trim($buffer);
-        if ($trimmed !== '') {
-            $lines[] = str_repeat(' ', $indent * $depth) . $trimmed;
-        }
-
         return implode("\n", $lines);
     }
 
-    private static function calculateDepth(string $line, int $indent = 1): int {
-        $spaces = 0;
-        $len = strlen($line);
-        for ($i = 0; $i < $len; $i++) {
-            if ($line[$i] === ' ') $spaces++;
-            else break;
+    # The lines of the expanded form without their indentation; $levels gets the depth of each.
+    # The decoder reads these: the indented text of a deep document grows with the square of its nesting
+    public static function expandLines(string $minified, ?array &$levels): array {
+        $lines = [];
+        $levels = [];
+        $depth = 0;
+        $len = strlen($minified);
+        $start = 0;
+        $i = 0;
+
+        while (true) {
+            $i += strcspn($minified, '";', $i);
+            if ($i >= $len) break;
+
+            if ($minified[$i] === '"') {
+                # Handle escape in quotes
+                $i++;
+                while ($i < $len) {
+                    $i += strcspn($minified, '"\\', $i);
+                    if ($i >= $len) break;
+                    if ($minified[$i] === '"') {
+                        $i++;
+                        break;
+                    }
+                    $i += 2;
+                }
+                if ($i > $len) $i = $len;
+                continue;
+            }
+
+            # Count consecutive semicolons
+            $semiCount = strspn($minified, ';', $i);
+
+            # Emit current buffer
+            $trimmed = substr($minified, $start, $i - $start);
+            if ($trimmed !== '' && ($trimmed[0] <= ' ' || $trimmed[-1] <= ' ')) $trimmed = trim($trimmed);
+            if ($trimmed !== '') {
+                $lines[] = $trimmed;
+                $levels[] = $depth;
+
+                # Scope openers: increase depth for children
+                $isListItem = $trimmed[0] === '-' && ($trimmed[1] ?? '') === ' ';
+                if ($trimmed[-1] === ':') {
+                    # Quoted spans are blanked first: a colon inside a quoted key must not look like "key: value"
+                    $bare = str_contains($trimmed, '"') ? preg_replace('/"(?:[^"\\\\]|\\\\.)*"/', '""', $trimmed) : $trimmed;
+                    # Array header as first field of a list item (- k[2]{a}:): its rows sit one level down, not two
+                    $isListHeader = $isListItem && preg_match('/\\]( ?\\{[^}]*\\})?:$/', $bare);
+                    if (strpos($bare, ':') === strlen($bare) - 1 && !$isListHeader) {
+                        $depth++;
+                    }
+                }
+                # List item children are indented 1 level deeper
+                if ($isListItem) {
+                    $depth++;
+                }
+            }
+
+            # Apply dedent: N semicolons = dedent (N-1) levels
+            if ($semiCount >= 2) {
+                $depth = max(0, $depth - ($semiCount - 1));
+            }
+
+            $i += $semiCount;
+            $start = $i;
         }
-        return $indent > 0 ? intdiv($spaces, $indent) : 0;
+
+        # Last buffer
+        $trimmed = trim(substr($minified, $start));
+        if ($trimmed !== '') {
+            $lines[] = $trimmed;
+            $levels[] = $depth;
+        }
+
+        return $lines;
     }
 }
