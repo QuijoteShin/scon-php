@@ -453,7 +453,12 @@ class Encoder {
         # Clean up common path segments
         $last = str_replace(['properties', 'content', 'application/json', 'schema'], '', $last);
         $last = trim($last, '.');
-        return $last ?: 'auto_' . substr(hash('xxh128', $path), 0, 6);
+        # The name is written bare after `s:` and `@s:`, so a key holding anything the grammar reads there
+        # (space, newline, quote, separator, bracket) cannot be one: it would cut the definition in two
+        if ($last === '' || $last === '0' || preg_match('/[\x00-\x20\x7f"\\\\;:,{}\[\]@#]/', $last)) {
+            return 'auto_' . substr(hash('xxh128', $path), 0, 6);
+        }
+        return $last;
     }
 
     # --- Formatting helpers ---
