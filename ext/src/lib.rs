@@ -11,110 +11,90 @@
 
 #![cfg_attr(windows, feature(abi_vectorcall))]
 
+use ext_php_rs::ffi::zend_hash_str_update;
 use ext_php_rs::prelude::*;
-use ext_php_rs::types::{ArrayKey, ZendHashTable, Zval};
+use ext_php_rs::types::{ZendHashTable, Zval};
 use scon::tape::{unescape, Node, TapeDecoder};
 use scon::value::SconMap;
 use scon::Value;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+// A Rust panic that reaches PHP aborts the whole process (an FPM worker, with every request it holds).
+// Each entry point turns it into an exception instead.
+fn guarded<T>(operation: &str, body: impl FnOnce() -> PhpResult<T>) -> PhpResult<T> {
+    catch_unwind(AssertUnwindSafe(body))
+        .unwrap_or_else(|_| Err(PhpException::default(format!("SCON {} error: internal failure", operation))))
+}
 
 // ============================================================================
 // Tape -> PHP Zval (decode: zero-intermediate)
 // ============================================================================
 
+// PHP turns a key into an integer only when it is written exactly as one: "200" and "-5" do, "007" and "-0" do not
+fn integer_key(key: &str) -> Option<i64> {
+    let bytes = key.as_bytes();
+    let digits = bytes.strip_prefix(b"-").unwrap_or(bytes);
+    let canonical = !digits.is_empty()
+        && digits.len() <= 19
+        && digits.iter().all(u8::is_ascii_digit)
+        && (digits[0] != b'0' || bytes.len() == 1);
+    if canonical { key.parse().ok() } else { None }
+}
+
+fn insert(table: &mut ZendHashTable, key: &str, mut value: Zval) {
+    match integer_key(key) {
+        Some(index) => { table.insert_at_index(index as _, value).ok(); }
+        None => {
+            // Pointer and length go straight to the engine: a key may hold a NUL byte, and no C string is built per key.
+            // SAFETY: `key` is valid for `key.len()` bytes and the table copies it; the table takes over `value`.
+            unsafe { zend_hash_str_update(table, key.as_ptr().cast(), key.len(), &mut value) };
+            std::mem::forget(value);
+        }
+    }
+}
+
 // Walk tape nodes emitting Zvals directly — no Value, no IndexMap, no CompactString
 fn tape_node_to_zval(nodes: &[Node], pos: &mut usize) -> Zval {
-    if *pos >= nodes.len() {
-        let mut z = Zval::new();
+    let mut z = Zval::new();
+    let Some(node) = nodes.get(*pos) else {
         z.set_null();
         return z;
-    }
+    };
+    *pos += 1;
 
-    match &nodes[*pos] {
-        Node::Null => {
-            *pos += 1;
-            let mut z = Zval::new();
-            z.set_null();
-            z
-        }
-        Node::Bool(b) => {
-            let b = *b;
-            *pos += 1;
-            let mut z = Zval::new();
-            z.set_bool(b);
-            z
-        }
-        Node::Integer(i) => {
-            let i = *i;
-            *pos += 1;
-            let mut z = Zval::new();
-            z.set_long(i);
-            z
-        }
-        Node::Float(f) => {
-            let f = *f;
-            *pos += 1;
-            let mut z = Zval::new();
-            z.set_double(f);
-            z
-        }
-        Node::String(s) => {
-            let s = *s;
-            *pos += 1;
-            let mut z = Zval::new();
-            z.set_string(&unescape(s), false).ok();
-            z
-        }
+    match *node {
+        Node::Null => z.set_null(),
+        Node::Bool(b) => z.set_bool(b),
+        Node::Integer(i) => z.set_long(i),
+        Node::Float(f) => z.set_double(f),
+        Node::String(s) => { z.set_string(&unescape(s), false).ok(); }
         Node::Array(count) => {
-            let count = *count;
-            *pos += 1;
             let mut ht = ZendHashTable::with_capacity(count as u32);
             for _ in 0..count {
                 let val = tape_node_to_zval(nodes, pos);
                 ht.push(val).ok();
             }
-            let mut z = Zval::new();
             z.set_hashtable(ht);
-            z
         }
         Node::Object(count) => {
-            let count = *count;
-            *pos += 1;
             let mut ht = ZendHashTable::with_capacity(count as u32);
             for _ in 0..count {
                 // Next node must be Key
-                let key = if *pos < nodes.len() {
-                    if let Node::Key(k) = &nodes[*pos] {
-                        *pos += 1;
-                        *k
-                    } else {
-                        *pos += 1;
-                        ""
-                    }
-                } else {
-                    break;
+                let key = match nodes.get(*pos) {
+                    Some(Node::Key(k)) => *k,
+                    Some(_) => "",
+                    None => break,
                 };
-
+                *pos += 1;
                 let val = tape_node_to_zval(nodes, pos);
-
-                // PHP turns a key into an integer only when it is written exactly as one: "200" and "-5" do, "007" does not
-                let key = unescape(key);
-                match key.parse::<i64>() {
-                    Ok(n) if n.to_string() == *key => { ht.insert_at_index(n as _, val).ok(); }
-                    _ => { ht.insert(&key, val).ok(); }
-                }
+                insert(&mut ht, &unescape(key), val);
             }
-            let mut z = Zval::new();
             z.set_hashtable(ht);
-            z
         }
-        Node::Key(_) => {
-            // Should not appear at top level — skip
-            *pos += 1;
-            let mut z = Zval::new();
-            z.set_null();
-            z
-        }
+        // Should not appear at top level — skip
+        Node::Key(_) => z.set_null(),
     }
+    z
 }
 
 // ============================================================================
@@ -142,44 +122,59 @@ fn zval_to_value(z: &Zval, depth: usize) -> Result<Value, String> {
         // A string that is not UTF-8 cannot be written; it is refused instead of becoming null
         z.str().map(|s| Value::String(s.into())).ok_or_else(|| "a string is not valid UTF-8".to_string())
     } else if let Some(ht) = z.array() {
-        if is_sequential(ht) {
-            let mut list = Vec::with_capacity(ht.len());
-            for (_, item) in ht.iter() {
-                list.push(zval_to_value(item, depth + 1)?);
-            }
-            Ok(Value::Array(list))
-        } else {
-            table_to_object(ht, depth)
-        }
+        table_to_value(ht, depth, false)
     } else if let Some(obj) = z.object().filter(|o| o.get_class_name().is_ok_and(|n| n == "stdClass")) {
         // stdClass is how PHP says "object", also when it is empty
-        table_to_object(obj.get_properties().map_err(|_| "the object cannot be read".to_string())?, depth)
+        table_to_value(obj.get_properties().map_err(|_| "the object cannot be read".to_string())?, depth, true)
     } else {
         Err("only null, bool, int, float, string, array and stdClass can be encoded".into())
     }
 }
 
-fn table_to_object(ht: &ZendHashTable, depth: usize) -> Result<Value, String> {
-    let mut map = SconMap::default();
-    for (key, item) in ht.iter() {
-        let name = match key {
-            ArrayKey::Long(n) => n.to_string(),
-            ArrayKey::String(name) => name,
-        };
-        map.insert(name.into(), zval_to_value(item, depth + 1)?);
-    }
-    Ok(Value::Object(map))
-}
+// A PHP array is a list when its keys are 0, 1, 2, ... in order; an empty one is written as a list.
+// One walk decides it: items collect as a list until a key breaks the sequence, then move into a map.
+fn table_to_value(ht: &ZendHashTable, depth: usize, always_object: bool) -> Result<Value, String> {
+    let len = ht.len();
+    let mut list: Vec<Value> = Vec::with_capacity(if always_object { 0 } else { len });
+    let mut map: Option<SconMap<_, Value>> = always_object.then(|| SconMap::with_capacity_and_hasher(len, Default::default()));
+    let mut index_text = itoa::Buffer::new();
 
-// A PHP array is a list when its keys are 0, 1, 2, ... in order; an empty one is written as a list
-fn is_sequential(ht: &ZendHashTable) -> bool {
-    ht.iter().enumerate().all(|(i, (key, _))| matches!(key, ArrayKey::Long(n) if n == i as i64))
+    // next_zval hands the key as the engine holds it: no String is built per key
+    let mut entries = ht.iter();
+    while let Some((key, item)) = entries.next_zval() {
+        let value = zval_to_value(item, depth + 1)?;
+        if map.is_none() {
+            if key.long() == Some(list.len() as i64) {
+                list.push(value);
+                continue;
+            }
+            let mut moved = SconMap::with_capacity_and_hasher(len, Default::default());
+            for (index, earlier) in list.drain(..).enumerate() {
+                moved.insert(index_text.format(index).into(), earlier);
+            }
+            map = Some(moved);
+        }
+        let name = match key.long() {
+            Some(index) => index_text.format(index).into(),
+            None => key.str().ok_or_else(|| "a key is not valid UTF-8".to_string())?.into(),
+        };
+        if let Some(map) = map.as_mut() {
+            map.insert(name, value);
+        }
+    }
+
+    Ok(match map {
+        Some(map) => Value::Object(map),
+        None => Value::Array(list),
+    })
 }
 
 fn encode_zval(data: &Zval, indent: usize) -> PhpResult<String> {
-    zval_to_value(data, 0)
-        .map(|value| scon::encode_with_indent(&value, indent))
-        .map_err(|e| PhpException::default(format!("SCON encode error: {}", e)))
+    guarded("encode", || {
+        zval_to_value(data, 0)
+            .map(|value| scon::encode_with_indent(&value, indent))
+            .map_err(|e| PhpException::default(format!("SCON encode error: {}", e)))
+    })
 }
 
 // ============================================================================
@@ -198,29 +193,38 @@ pub fn scon_encode_indent(data: &Zval, indent: i64) -> PhpResult<String> {
     encode_zval(data, indent.max(1) as usize)
 }
 
-/// Decode SCON string to PHP array — tape -> Zval direct, no Value intermediate
+/// Decode SCON string to PHP array — tape -> Zval direct, no Value intermediate.
+/// max_depth and max_nodes override the limits for input nobody verified (defaults: 128, and 16 nodes per input byte).
 #[php_function]
-pub fn scon_decode(scon_string: &str) -> PhpResult<Zval> {
-    let mut decoder = TapeDecoder::new();
-    match decoder.decode(scon_string) {
-        Ok(tape) => {
-            let mut pos = 0;
-            Ok(tape_node_to_zval(&tape.nodes, &mut pos))
+pub fn scon_decode(scon_string: &str, max_depth: Option<i64>, max_nodes: Option<i64>) -> PhpResult<Zval> {
+    guarded("decode", || {
+        let mut decoder = TapeDecoder::new();
+        if let Some(depth) = max_depth {
+            decoder = decoder.with_max_depth(depth.max(0) as usize);
         }
-        Err(e) => Err(PhpException::default(format!("SCON decode error: {}", e))),
-    }
+        if let Some(nodes) = max_nodes {
+            decoder = decoder.with_max_nodes(nodes.max(0) as usize);
+        }
+        match decoder.decode(scon_string) {
+            Ok(tape) => {
+                let mut pos = 0;
+                Ok(tape_node_to_zval(tape.nodes(), &mut pos))
+            }
+            Err(e) => Err(PhpException::default(format!("SCON decode error: {}", e))),
+        }
+    })
 }
 
 /// Minify SCON string (semicolon-delimited single line)
 #[php_function]
-pub fn scon_minify(scon_string: &str) -> String {
-    scon::minify(scon_string)
+pub fn scon_minify(scon_string: &str) -> PhpResult<String> {
+    guarded("minify", || Ok(scon::minify(scon_string)))
 }
 
 /// Expand minified SCON to indented format
 #[php_function]
-pub fn scon_expand(minified: &str, indent: Option<i64>) -> String {
-    scon::expand(minified, indent.unwrap_or(1).max(1) as usize)
+pub fn scon_expand(minified: &str, indent: Option<i64>) -> PhpResult<String> {
+    guarded("expand", || Ok(scon::expand(minified, indent.unwrap_or(1).clamp(1, 64) as usize)))
 }
 
 // Module registration
