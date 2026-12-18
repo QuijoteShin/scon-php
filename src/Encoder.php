@@ -3,6 +3,11 @@
 namespace Scon;
 
 use Scon\TreeHash;
+# Imported by name: an unqualified call inside a namespace is looked up on every call and never
+# compiled to the engine's own instructions (strlen, count, is_array...)
+use function array_is_list, array_key_exists, array_key_first, array_keys, array_map, count, implode, is_array, is_bool,
+    is_float, is_int, is_numeric, is_scalar, is_string, json_encode, preg_match, str_contains, str_repeat, strcspn,
+    strlen, strtr, strval, substr;
 
 class Encoder {
 
@@ -22,6 +27,10 @@ class Encoder {
     const SEMICOLON = ';';
     const HEADER = '#!scon/1.0';
 
+    # Characters that force quotes: white space is the six bytes PCRE's \s matches
+    private const VALUE_STOPS = " \t\n\v\f\r:\"\\;@#{[]}";
+    private const KEY_STOPS = " \t\n\v\f\r:[]{}\"\\;@#,";
+
     private int $indent;
     private string $delimiter;
     private string $mode; # warn (default), loose, strict
@@ -31,6 +40,13 @@ class Encoder {
     private bool $autoExtract;
     private bool $header;
     private array $warnings = [];
+    private string $valueStops;
+    private bool $delimiterIsStop;
+    private array $schemas = []; # the registry's schemas while a body is being written
+    private array $lines = [];
+    private array $keys = []; # written form of each key seen
+    private array $strings = []; # written form of short string values seen
+    private array $pads = []; # indentation by depth
 
     public function __construct(array $options = []) {
         $this->indent = $options['indent'] ?? 1;
@@ -42,6 +58,8 @@ class Encoder {
         $this->registry = new SchemaRegistry();
         $this->extractedSchemas = [];
         $this->warnings = [];
+        $this->delimiterIsStop = strlen($this->delimiter) === 1;
+        $this->valueStops = self::VALUE_STOPS . ($this->delimiterIsStop ? $this->delimiter : '');
     }
 
     public function getRegistry(): SchemaRegistry {
@@ -125,8 +143,13 @@ class Encoder {
             if ($data instanceof \stdClass) {
                 $data = (array)$data;
             }
-            foreach ($this->encodeValue($data, 0) as $line) {
-                $lines[] = $line;
+            $this->schemas = $allSchemas;
+            $this->lines = $lines;
+            try {
+                $this->encodeValue($data, 0);
+                $lines = $this->lines;
+            } finally {
+                $this->lines = [];
             }
         }
 
@@ -168,7 +191,7 @@ class Encoder {
 
     # Encode data as inline single-line notation
     private function encodeInline(mixed $data): string {
-        if ($this->isPrimitive($data)) {
+        if ($data === null || is_scalar($data)) {
             return $this->encodePrimitive($data);
         }
 
@@ -177,7 +200,7 @@ class Encoder {
             $data = (array)$data;
         }
 
-        if (is_array($data) && $this->isSequentialArray($data)) {
+        if (is_array($data) && array_is_list($data)) {
             $items = array_map(fn($v) => $this->encodeInline($v), $data);
             return self::OPEN_BRACKET . implode(', ', $items) . self::CLOSE_BRACKET;
         }
@@ -196,11 +219,11 @@ class Encoder {
     }
 
     # Encode value with indentation (TOON-style body)
-    private function encodeValue(mixed $value, int $depth): \Generator {
-        if ($this->isPrimitive($value)) {
+    private function encodeValue(mixed $value, int $depth): void {
+        if ($value === null || is_scalar($value)) {
             $encoded = $this->encodePrimitive($value);
             if ($encoded !== '') {
-                yield $encoded;
+                $this->lines[] = $encoded;
             }
             return;
         }
@@ -211,55 +234,60 @@ class Encoder {
         }
 
         if (is_array($value)) {
-            if ($this->isSequentialArray($value)) {
-                yield from $this->encodeArray(null, $value, $depth);
+            if (array_is_list($value)) {
+                $this->encodeArray(null, $value, $depth);
             } else {
-                yield from $this->encodeObject($value, $depth);
+                $this->encodeObject($value, $depth);
             }
         }
     }
 
-    private function encodeObject(array $obj, int $depth): \Generator {
+    private function encodeObject(array $obj, int $depth): void {
+        $pad = $this->pads[$depth] ?? $this->pad($depth);
+
         foreach ($obj as $key => $val) {
-            # Nested empty object: (object)[] or stdClass → key: {}
-            if ($this->isEmptyObject($val)) {
-                yield $this->indentedLine($depth, $this->encodeKey($key) . ': {}');
+            if ($val === null || is_scalar($val)) {
+                $encodedKey = $this->keys[$key] ?? $this->encodeKey($key);
+                $this->lines[] = "$pad$encodedKey: " . $this->encodePrimitive($val);
                 continue;
             }
-            # Normalize nested stdClass to array
             if ($val instanceof \stdClass) {
+                # Nested empty object: (object)[] or stdClass → key: {}
+                if ($this->isEmptyObject($val)) {
+                    $this->lines[] = $pad . $this->encodeKey($key) . ': {}';
+                    continue;
+                }
+                # Normalize nested stdClass to array
                 $val = (array)$val;
             }
-            if ($this->isPrimitive($val)) {
-                $encodedKey = $this->encodeKey($key);
-                $encodedVal = $this->encodePrimitive($val);
-                yield $this->indentedLine($depth, "$encodedKey: $encodedVal");
-            } elseif (is_array($val) && $this->isSequentialArray($val)) {
-                yield from $this->encodeArray($key, $val, $depth);
-            } elseif (is_array($val)) {
-                $encodedKey = $this->encodeKey($key);
-                # Check if value matches a registered schema
-                $schemaRef = $this->findMatchingSchema($val);
-                if ($schemaRef !== null) {
-                    yield $this->indentedLine($depth, "$encodedKey: @s:$schemaRef");
-                } else {
-                    yield $this->indentedLine($depth, "$encodedKey:");
-                    if (!empty($val)) {
-                        yield from $this->encodeObject($val, $depth + 1);
-                    }
-                }
+            if (!is_array($val)) continue;
+
+            if (array_is_list($val)) {
+                $this->encodeArray($key, $val, $depth);
+                continue;
+            }
+
+            $encodedKey = $this->keys[$key] ?? $this->encodeKey($key);
+            # Check if value matches a registered schema
+            $schemaRef = $this->schemas ? $this->findMatchingSchema($val) : null;
+            if ($schemaRef !== null) {
+                $this->lines[] = "$pad$encodedKey: @s:$schemaRef";
+            } else {
+                $this->lines[] = "$pad$encodedKey:";
+                $this->encodeObject($val, $depth + 1);
             }
         }
     }
 
-    private function encodeArray(?string $key, array $array, int $depth): \Generator {
+    private function encodeArray(?string $key, array $array, int $depth): void {
         $length = count($array);
+        $pad = $this->pads[$depth] ?? $this->pad($depth);
 
         if ($length === 0) {
             if ($key !== null) {
-                yield $this->indentedLine($depth, $this->encodeKey($key) . ': []');
+                $this->lines[] = $pad . $this->encodeKey($key) . ': []';
             } else {
-                yield $this->indentedLine($depth, '[]');
+                $this->lines[] = $pad . '[]';
             }
             return;
         }
@@ -268,7 +296,7 @@ class Encoder {
         if ($this->isArrayOfPrimitives($array)) {
             $header = $this->formatHeader($length, $key);
             $values = $this->encodeAndJoinPrimitives($array);
-            yield $this->indentedLine($depth, "$header $values");
+            $this->lines[] = "$pad$header $values";
             return;
         }
 
@@ -276,82 +304,88 @@ class Encoder {
         if ($this->isArrayOfObjects($array)) {
             $fields = $this->extractTabularHeader($array);
             if ($fields !== null) {
-                yield from $this->encodeTabularArray($key, $array, $fields, $depth);
+                $this->encodeTabularArray($key, $array, $fields, $depth);
                 return;
             }
         }
 
         # Array mixto / expandido
-        yield from $this->encodeMixedArray($key, $array, $depth);
+        $this->encodeMixedArray($key, $array, $depth);
     }
 
-    private function encodeTabularArray(?string $key, array $rows, array $fields, int $depth): \Generator {
+    private function encodeTabularArray(?string $key, array $rows, array $fields, int $depth): void {
         $length = count($rows);
         $header = $this->formatHeader($length, $key, $fields);
-        yield $this->indentedLine($depth, $header);
+        $this->lines[] = ($this->pads[$depth] ?? $this->pad($depth)) . $header;
+        $pad = $this->pads[$depth + 1] ?? $this->pad($depth + 1);
 
+        $glue = $this->delimiter . ' ';
         foreach ($rows as $row) {
-            $values = [];
+            $cells = [];
             foreach ($fields as $field) {
-                $values[] = $row[$field] ?? null;
+                $cells[] = $this->encodePrimitive($row[$field] ?? null);
             }
-            yield $this->indentedLine($depth + 1, $this->encodeAndJoinPrimitives($values));
+            $this->lines[] = $pad . implode($glue, $cells);
         }
     }
 
-    private function encodeMixedArray(?string $key, array $items, int $depth): \Generator {
+    private function encodeMixedArray(?string $key, array $items, int $depth): void {
         $header = $this->formatHeader(count($items), $key);
-        yield $this->indentedLine($depth, $header);
+        $this->lines[] = ($this->pads[$depth] ?? $this->pad($depth)) . $header;
 
         foreach ($items as $item) {
-            yield from $this->encodeListItem($item, $depth + 1);
+            $this->encodeListItem($item, $depth + 1);
         }
     }
 
     # Every value has a form as a dash item: a value with none would leave the list shorter without a word
-    private function encodeListItem(mixed $item, int $depth): \Generator {
+    private function encodeListItem(mixed $item, int $depth): void {
+        $dash = ($this->pads[$depth] ?? $this->pad($depth)) . self::LIST_ITEM_PREFIX;
+
         if ($item instanceof \stdClass) {
             if ($this->isEmptyObject($item)) {
-                yield $this->indentedListItem($depth, '{}');
+                $this->lines[] = $dash . '{}';
                 return;
             }
             $item = (array)$item;
         }
-        if ($this->isPrimitive($item)) {
-            yield $this->indentedListItem($depth, $this->encodePrimitive($item));
-        } elseif (is_array($item) && !$this->isSequentialArray($item)) {
-            $schemaRef = $this->findMatchingSchema($item);
+        if ($item === null || is_scalar($item)) {
+            $this->lines[] = $dash . $this->encodePrimitive($item);
+        } elseif (!is_array($item)) {
+            throw new \InvalidArgumentException('SCON cannot write a ' . get_debug_type($item));
+        } elseif (!array_is_list($item)) {
+            $schemaRef = $this->schemas ? $this->findMatchingSchema($item) : null;
             if ($schemaRef !== null) {
-                yield $this->indentedListItem($depth, "@s:$schemaRef");
+                $this->lines[] = "$dash@s:$schemaRef";
             } else {
-                yield from $this->encodeObjectAsListItem($item, $depth);
+                $this->encodeObjectAsListItem($item, $depth);
             }
-        } elseif (is_array($item) && empty($item)) {
-            yield $this->indentedListItem($depth, '[]');
-        } elseif (is_array($item) && $this->isArrayOfPrimitives($item)) {
+        } elseif (empty($item)) {
+            $this->lines[] = $dash . '[]';
+        } elseif ($this->isArrayOfPrimitives($item)) {
             $subHeader = $this->formatHeader(count($item), null);
             $values = $this->encodeAndJoinPrimitives($item);
-            yield $this->indentedListItem($depth, "$subHeader $values");
-        } elseif (is_array($item)) {
-            yield $this->indentedListItem($depth, $this->formatHeader(count($item), null));
-            foreach ($item as $nested) {
-                yield from $this->encodeListItem($nested, $depth + 1);
-            }
+            $this->lines[] = "$dash$subHeader $values";
         } else {
-            throw new \InvalidArgumentException('SCON cannot write a ' . get_debug_type($item));
+            $this->lines[] = $dash . $this->formatHeader(count($item), null);
+            foreach ($item as $nested) {
+                $this->encodeListItem($nested, $depth + 1);
+            }
         }
     }
 
-    private function encodeObjectAsListItem(array $obj, int $depth): \Generator {
+    private function encodeObjectAsListItem(array $obj, int $depth): void {
+        $dash = ($this->pads[$depth] ?? $this->pad($depth)) . self::LIST_ITEM_PREFIX;
+
         if (empty($obj)) {
-            yield $this->indentedLine($depth, self::LIST_ITEM_PREFIX);
+            $this->lines[] = $dash;
             return;
         }
 
-        $keys = array_keys($obj);
-        $firstKey = $keys[0];
+        $firstKey = array_key_first($obj);
         $firstVal = $obj[$firstKey];
-        $rest = array_slice($obj, 1, null, true);
+        $rest = $obj;
+        unset($rest[$firstKey]);
 
         $encodedKey = $this->encodeKey($firstKey);
         $emptyObject = $this->isEmptyObject($firstVal);
@@ -360,34 +394,36 @@ class Encoder {
         }
 
         if ($emptyObject) {
-            yield $this->indentedListItem($depth, "$encodedKey: {}");
-        } elseif ($this->isPrimitive($firstVal)) {
-            yield $this->indentedListItem($depth, "$encodedKey: " . $this->encodePrimitive($firstVal));
-        } elseif (is_array($firstVal) && $this->isSequentialArray($firstVal) && empty($firstVal)) {
-            yield $this->indentedListItem($depth, "$encodedKey: []");
-        } elseif (is_array($firstVal) && $this->isSequentialArray($firstVal) && $this->isArrayOfPrimitives($firstVal)) {
-            $hdr = $this->formatHeader(count($firstVal), null);
-            $vals = $this->encodeAndJoinPrimitives($firstVal);
-            yield $this->indentedListItem($depth, "$encodedKey$hdr $vals");
-        } elseif (is_array($firstVal) && $this->isSequentialArray($firstVal)) {
-            # Written as a list: as a block of keys, another language reads it back as an object with the keys 0, 1, 2
-            yield $this->indentedListItem($depth, $encodedKey . $this->formatHeader(count($firstVal), null));
-            foreach ($firstVal as $nested) {
-                yield from $this->encodeListItem($nested, $depth + 1);
+            $this->lines[] = "$dash$encodedKey: {}";
+        } elseif ($firstVal === null || is_scalar($firstVal)) {
+            $this->lines[] = "$dash$encodedKey: " . $this->encodePrimitive($firstVal);
+        } elseif (is_array($firstVal) && array_is_list($firstVal)) {
+            if (empty($firstVal)) {
+                $this->lines[] = "$dash$encodedKey: []";
+            } elseif ($this->isArrayOfPrimitives($firstVal)) {
+                $hdr = $this->formatHeader(count($firstVal), null);
+                $vals = $this->encodeAndJoinPrimitives($firstVal);
+                $this->lines[] = "$dash$encodedKey$hdr $vals";
+            } else {
+                # Written as a list: as a block of keys, another language reads it back as an object with the keys 0, 1, 2
+                $this->lines[] = $dash . $encodedKey . $this->formatHeader(count($firstVal), null);
+                foreach ($firstVal as $nested) {
+                    $this->encodeListItem($nested, $depth + 1);
+                }
             }
         } elseif (is_array($firstVal)) {
-            yield $this->indentedListItem($depth, "$encodedKey:");
-            yield from $this->encodeObject($firstVal, $depth + 2);
+            $this->lines[] = "$dash$encodedKey:";
+            $this->encodeObject($firstVal, $depth + 2);
         }
 
         if (!empty($rest)) {
-            yield from $this->encodeObject($rest, $depth + 1);
+            $this->encodeObject($rest, $depth + 1);
         }
     }
 
     # Find a registered schema that matches this data exactly
     private function findMatchingSchema(array $data): ?string {
-        foreach ($this->registry->getAll('s') as $name => $def) {
+        foreach ($this->schemas as $name => $def) {
             if ($data === $def) {
                 return $name;
             }
@@ -425,14 +461,17 @@ class Encoder {
     private function formatHeader(int $length, ?string $key = null, ?array $fields = null): string {
         $header = '';
         if ($key !== null) {
-            $header .= $this->encodeKey($key);
+            $header .= $this->keys[$key] ?? $this->encodeKey($key);
         }
 
         $delimSuffix = ($this->delimiter !== self::COMMA) ? $this->delimiter : '';
         $header .= self::OPEN_BRACKET . $length . $delimSuffix . self::CLOSE_BRACKET;
 
         if ($fields !== null) {
-            $qFields = array_map([$this, 'encodeKey'], $fields);
+            $qFields = [];
+            foreach ($fields as $field) {
+                $qFields[] = $this->keys[$field] ?? $this->encodeKey($field);
+            }
             $header .= self::OPEN_BRACE . implode($this->delimiter, $qFields) . self::CLOSE_BRACE;
         }
 
@@ -444,18 +483,22 @@ class Encoder {
         if (empty($array)) return null;
 
         $first = $array[0];
-        if (!is_array($first) || $this->isSequentialArray($first)) return null;
+        if (!is_array($first) || array_is_list($first)) return null;
 
         $firstKeys = array_keys($first);
         if (empty($firstKeys)) return null;
+        $width = count($firstKeys);
 
         foreach ($array as $row) {
             if (!is_array($row)) return null;
-            $rowKeys = array_keys($row);
-            if (count($rowKeys) !== count($firstKeys)) return null;
+            if (count($row) !== $width) return null;
             foreach ($firstKeys as $fk) {
-                if (!array_key_exists($fk, $row)) return null;
-                if (!$this->isPrimitive($row[$fk])) return null;
+                $cell = $row[$fk] ?? null;
+                if ($cell === null) {
+                    if (!array_key_exists($fk, $row)) return null;
+                } elseif (!is_scalar($cell)) {
+                    return null;
+                }
             }
         }
 
@@ -465,93 +508,87 @@ class Encoder {
     # --- Primitive encoding (same as TOON) ---
 
     private function encodePrimitive(mixed $value): string {
-        if ($value === null) return self::NULL_LITERAL;
-        if (is_bool($value)) return $value ? self::TRUE_LITERAL : self::FALSE_LITERAL;
-        if (is_int($value)) return strval($value);
+        if (is_string($value)) return $this->strings[$value] ?? $this->encodeString($value);
+        if (is_int($value)) return (string)$value;
         if (is_float($value)) {
             # Shortest round-trip repr; strval() honors the 'precision' ini (14) and drops digits
             $encoded = json_encode($value, JSON_PRESERVE_ZERO_FRACTION);
             return $encoded !== false ? $encoded : strval($value);
         }
-        if (is_string($value)) return $this->encodeString($value);
+        if ($value === null) return self::NULL_LITERAL;
+        if (is_bool($value)) return $value ? self::TRUE_LITERAL : self::FALSE_LITERAL;
         return '';
     }
 
     private function encodeString(string $value): string {
-        if ($this->isSafeUnquoted($value)) return $value;
-        # Warn on strings that look like incomplete structures
-        if (isset($value[0]) && ($value[0] === '{' || $value[0] === '[')) {
-            $this->warnings[] = "String starts with '{$value[0]}', possible incomplete structure: " . substr($value, 0, 60);
+        if ($this->isSafeUnquoted($value)) {
+            $encoded = $value;
+        } else {
+            # Warn on strings that look like incomplete structures
+            if (isset($value[0]) && ($value[0] === '{' || $value[0] === '[')) {
+                $this->warnings[] = "String starts with '{$value[0]}', possible incomplete structure: " . substr($value, 0, 60);
+                return self::DOUBLE_QUOTE . $this->escapeString($value) . self::DOUBLE_QUOTE;
+            }
+            $encoded = self::DOUBLE_QUOTE . $this->escapeString($value) . self::DOUBLE_QUOTE;
         }
-        return self::DOUBLE_QUOTE . $this->escapeString($value) . self::DOUBLE_QUOTE;
+        # Short values repeat (types, units, states); one that warns is never kept, so that it warns every time
+        if (strlen($value) <= 32 && count($this->strings) < 4096) $this->strings[$value] = $encoded;
+        return $encoded;
     }
 
     private function encodeKey(string $key): string {
-        if ($this->isValidUnquotedKey($key)) return $key;
-        return self::DOUBLE_QUOTE . $this->escapeString($key) . self::DOUBLE_QUOTE;
+        $encoded = $this->isValidUnquotedKey($key) ? $key : self::DOUBLE_QUOTE . $this->escapeString($key) . self::DOUBLE_QUOTE;
+        # The same few keys come back on every object of a document; capped for a map with a key per record
+        if (count($this->keys) < 4096) $this->keys[$key] = $encoded;
+        return $encoded;
     }
 
     private function escapeString(string $str): string {
-        $escaped = str_replace('\\', '\\\\', $str);
-        $escaped = str_replace('"', '\\"', $escaped);
-        $escaped = str_replace("\n", '\\n', $escaped);
-        $escaped = str_replace("\r", '\\r', $escaped);
-        $escaped = str_replace("\t", '\\t', $escaped);
-        $escaped = str_replace(';', '\\;', $escaped);
-        return $escaped;
+        return strtr($str, ['\\' => '\\\\', '"' => '\\"', "\n" => '\\n', "\r" => '\\r', "\t" => '\\t', ';' => '\\;']);
     }
 
     private function isSafeUnquoted(string $value): bool {
         if ($value === '') return false;
-        if (in_array($value, [self::TRUE_LITERAL, self::FALSE_LITERAL, self::NULL_LITERAL], true)) return false;
-        if (is_numeric($value)) return false;
-        if (strpos($value, $this->delimiter) !== false) return false;
-        if (preg_match('/[\s:"\\\\;@#\{\[\]\}]/', $value)) return false;
+        if ($value === self::TRUE_LITERAL || $value === self::FALSE_LITERAL || $value === self::NULL_LITERAL) return false;
+        if (strcspn($value, $this->valueStops) !== strlen($value)) return false;
+        if (!$this->delimiterIsStop && str_contains($value, $this->delimiter)) return false;
+        # A numeric string starts with a digit, a sign or a dot: white space before it was refused above
+        $first = $value[0];
+        if (($first <= '9' && $first >= '+') && is_numeric($value)) return false;
         return true;
     }
 
     private function isValidUnquotedKey(string $key): bool {
         if ($key === '') return false;
-        if ($key[0] === '#') return false; # starts-with-# looks like comment
-        if (preg_match('/[:\[\]{}"\\\\\s;@#,]/', $key)) return false;
-        return true;
+        return strcspn($key, self::KEY_STOPS) === strlen($key);
     }
 
     private function encodeAndJoinPrimitives(array $values): string {
-        return implode($this->delimiter . ' ', array_map([$this, 'encodePrimitive'], $values));
-    }
-
-    private function isPrimitive(mixed $value): bool {
-        return is_null($value) || is_bool($value) || is_int($value) || is_float($value) || is_string($value);
-    }
-
-    private function isSequentialArray(mixed $arr): bool {
-        if (!is_array($arr) || empty($arr)) return is_array($arr);
-        return array_keys($arr) === range(0, count($arr) - 1);
+        $encoded = [];
+        foreach ($values as $value) {
+            $encoded[] = $this->encodePrimitive($value);
+        }
+        return implode($this->delimiter . ' ', $encoded);
     }
 
     private function isArrayOfPrimitives(array $arr): bool {
-        if (!$this->isSequentialArray($arr)) return false;
+        if (!array_is_list($arr)) return false;
         foreach ($arr as $item) {
-            if (!$this->isPrimitive($item)) return false;
+            if ($item !== null && !is_scalar($item)) return false;
         }
         return true;
     }
 
     private function isArrayOfObjects(array $arr): bool {
-        if (!$this->isSequentialArray($arr)) return false;
+        if (!array_is_list($arr)) return false;
         foreach ($arr as $item) {
-            if (!is_array($item) || $this->isSequentialArray($item)) return false;
+            if (!is_array($item) || array_is_list($item)) return false;
         }
         return true;
     }
 
-    private function indentedLine(int $depth, string $content): string {
-        return str_repeat(' ', $this->indent * $depth) . $content;
-    }
-
-    private function indentedListItem(int $depth, string $content): string {
-        return $this->indentedLine($depth, self::LIST_ITEM_PREFIX . $content);
+    private function pad(int $depth): string {
+        return $this->pads[$depth] = str_repeat(' ', $this->indent * $depth);
     }
 
     # Detect empty object: stdClass or (object)[] cast
